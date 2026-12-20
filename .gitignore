@@ -1,0 +1,30 @@
+# Target & build outputs
+target/
+release/
+**/*.rs.bk
+
+# Legacy archived Electron app & installer logs
+legacy-electron/
+*.log
+
+# Local user data, databases, worlds & secrets
+*.db
+*.db-shm
+*.db-wal
+*.bak
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+instances/
+minecraft/
+runtimes/temurin-*
+skins/
+logs/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

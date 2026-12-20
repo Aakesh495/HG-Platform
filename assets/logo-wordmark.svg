@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 128" fill="none">
+  <defs>
+    <linearGradient id="hgNavy" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111D30"/>
+      <stop offset="100%" stop-color="#080D18"/>
+    </linearGradient>
+    <linearGradient id="hgBlue" x1="20" y1="16" x2="108" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#53A5FF"/>
+      <stop offset="100%" stop-color="#2685FF"/>
+    </linearGradient>
+  </defs>
+  <polygon points="64,8 112.5,36 112.5,92 64,120 15.5,92 15.5,36" fill="url(#hgNavy)" stroke="url(#hgBlue)" stroke-width="6"/>
+  <polygon points="64,14 107.3,39 107.3,89 64,114 20.7,89 20.7,39" fill="none" stroke="#24344D" stroke-width="1.5"/>
+  <polygon points="64,21 74,27 64,32 54,27" fill="#53A5FF"/>
+  <polygon points="34,43 38,39 46,39 46,59 55,59 55,39 64,39 64,89 55,89 55,69 46,69 46,89 34,89" fill="#F1F5FC"/>
+  <polygon points="64,39 90,39 94,43 94,51 74,51 74,77 83,77 83,68 76,68 76,60 94,60 94,85 90,89 64,89" fill="url(#hgBlue)"/>
+  <text x="142" y="68" fill="#F1F5FC" font-family="Segoe UI, Arial, sans-serif" font-weight="800" font-size="40" letter-spacing="2">HG-LAUNCHER</text>
+  <text x="144" y="96" fill="#53A5FF" font-family="Segoe UI, Arial, sans-serif" font-weight="600" font-size="15" letter-spacing="2.5">RUST EDITION • HATTODI</text>
+</svg>

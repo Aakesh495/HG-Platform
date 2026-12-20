@@ -1,0 +1,14 @@
+[package]
+name = "hg-network"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "HTTP client builder and resumable hash-verified downloader for HG Platform"
+
+[dependencies]
+anyhow.workspace = true
+hg-security = { path = "../hg-security" }
+reqwest.workspace = true
+serde.workspace = true
+tokio.workspace = true

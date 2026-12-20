@@ -1,0 +1,17 @@
+pub mod accounts;
+pub mod components;
+pub mod dashboard;
+pub mod doctor;
+pub mod downloads;
+pub mod modpacks;
+pub mod modrinth_store;
+pub mod mods;
+pub mod multiplayer;
+pub mod performance;
+pub mod profiles;
+pub mod runtimes;
+pub mod settings;
+pub mod skins;
+pub mod theme;
+pub mod versions;
+pub mod worlds;

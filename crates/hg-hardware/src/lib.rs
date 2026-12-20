@@ -1,0 +1,371 @@
+use serde::{Deserialize, Serialize};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, ProcessesToUpdate, RefreshKind, System};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareSpecs {
+    pub cpu_model: String,
+    pub cpu_cores: usize,
+    pub cpu_threads: usize,
+    pub total_ram_mb: u64,
+    pub available_ram_mb: u64,
+    pub gpu_name: String,
+    pub gpu_vendor: String,
+    pub gpu_vram_mb: Option<u64>,
+    pub is_integrated_gpu: bool,
+    pub storage_type: String,
+    pub memory_channels: String,
+    pub os_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeavyProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub memory_mb: u64,
+    pub cpu_percent: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveTelemetrySample {
+    pub cpu_percent: f32,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+    pub available_ram_mb: u64,
+    pub heavy_processes: Vec<HeavyProcessInfo>,
+}
+
+/// Persistent telemetry sampler that reuses a single `sysinfo::System` handle across polls,
+/// avoiding the CPU and allocation spike of calling `System::new_all()` repeatedly.
+pub struct TelemetrySampler {
+    sys: System,
+}
+
+impl Default for TelemetrySampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TelemetrySampler {
+    pub fn new() -> Self {
+        let sys = System::new_with_specifics(
+            RefreshKind::new()
+                .with_cpu(CpuRefreshKind::everything())
+                .with_memory(MemoryRefreshKind::everything()),
+        );
+        Self { sys }
+    }
+
+    pub fn sample(&mut self, include_processes: bool) -> LiveTelemetrySample {
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        let heavy_processes = if include_processes {
+            self.sys.refresh_processes(ProcessesToUpdate::All, true);
+            collect_heavy_processes(&self.sys)
+        } else {
+            Vec::new()
+        };
+
+        let cpu_percent = self.sys.global_cpu_usage();
+        let ram_total_mb = self.sys.total_memory() / (1024 * 1024);
+        let available_ram_mb = self.sys.available_memory() / (1024 * 1024);
+        let ram_used_mb = ram_total_mb.saturating_sub(available_ram_mb);
+
+        LiveTelemetrySample {
+            cpu_percent,
+            ram_used_mb,
+            ram_total_mb,
+            available_ram_mb,
+            heavy_processes,
+        }
+    }
+}
+
+fn collect_heavy_processes(sys: &System) -> Vec<HeavyProcessInfo> {
+    let mut list: Vec<HeavyProcessInfo> = sys
+        .processes()
+        .iter()
+        .filter_map(|(pid, proc_)| {
+            let mem_mb = proc_.memory() / (1024 * 1024);
+            if mem_mb < 150 {
+                return None;
+            }
+            let name = proc_.name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("javaw") || lower.contains("hg-launcher") || lower.contains("system")
+            {
+                return None;
+            }
+            Some(HeavyProcessInfo {
+                pid: pid.as_u32(),
+                name,
+                memory_mb: mem_mb,
+                cpu_percent: proc_.cpu_usage(),
+            })
+        })
+        .collect();
+    list.sort_by_key(|a| std::cmp::Reverse(a.memory_mb));
+    list.truncate(20);
+    list
+}
+
+/// Fast, non-blocking hardware detection suitable for application startup.
+pub fn detect_hardware_specs_fast() -> HardwareSpecs {
+    let mut sys = System::new_with_specifics(
+        RefreshKind::new()
+            .with_cpu(CpuRefreshKind::new())
+            .with_memory(MemoryRefreshKind::everything()),
+    );
+    sys.refresh_cpu_list(CpuRefreshKind::new());
+    sys.refresh_memory();
+
+    let cpu_model = sys
+        .cpus()
+        .first()
+        .map(|c| c.brand().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown CPU".to_string());
+    let cpu_threads = sys.cpus().len().max(1);
+    let cpu_cores = sys.physical_core_count().unwrap_or(cpu_threads).max(1);
+
+    let total_ram_mb = sys.total_memory() / (1024 * 1024);
+    let available_ram_mb = sys.available_memory() / (1024 * 1024);
+
+    let (gpu_name, gpu_vram_mb) = detect_windows_gpu_registry()
+        .unwrap_or_else(|| ("Windows Display Adapter".to_string(), None));
+    let (gpu_vendor, is_integrated_gpu) = classify_gpu(&gpu_name);
+
+    let os_name = format!(
+        "{} {}",
+        System::name().unwrap_or_else(|| "Windows".to_string()),
+        System::os_version().unwrap_or_default()
+    )
+    .trim()
+    .to_string();
+
+    HardwareSpecs {
+        cpu_model,
+        cpu_cores,
+        cpu_threads,
+        total_ram_mb,
+        available_ram_mb,
+        gpu_name,
+        gpu_vendor,
+        gpu_vram_mb,
+        is_integrated_gpu,
+        storage_type: detect_storage_type_fast(),
+        memory_channels: "Dual-Channel / System Managed".to_string(),
+        os_name,
+    }
+}
+
+/// Full hardware probe (may invoke PowerShell/CIM on Windows; run off the UI thread).
+pub fn detect_hardware_specs() -> HardwareSpecs {
+    let mut specs = detect_hardware_specs_fast();
+    let (gpu_name, gpu_vram_mb) = detect_windows_gpu_registry()
+        .or_else(|| Some(detect_windows_gpu_cim()))
+        .unwrap_or((specs.gpu_name.clone(), specs.gpu_vram_mb));
+    let (gpu_vendor, is_integrated_gpu) = classify_gpu(&gpu_name);
+    specs.gpu_name = gpu_name;
+    specs.gpu_vendor = gpu_vendor;
+    specs.is_integrated_gpu = is_integrated_gpu;
+    specs.gpu_vram_mb = gpu_vram_mb;
+    specs.storage_type = detect_storage_type_cim();
+    specs
+}
+
+pub fn classify_gpu(name: &str) -> (String, bool) {
+    let lower = name.to_ascii_lowercase();
+    let vendor = if lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("rtx")
+        || lower.contains("gtx")
+    {
+        "NVIDIA"
+    } else if lower.contains("amd") || lower.contains("radeon") || lower.contains("ati") {
+        "AMD"
+    } else if lower.contains("intel")
+        || lower.contains("uhd")
+        || lower.contains("iris")
+        || lower.contains("arc")
+    {
+        "Intel"
+    } else {
+        "Unknown"
+    }
+    .to_string();
+
+    let is_igpu = lower.contains("radeon(tm) graphics")
+        || lower.contains("radeon (tm) graphics")
+        || lower.contains("amd radeon graphics")
+        || lower.contains("radeon vega")
+        || lower.contains("uhd graphics")
+        || lower.contains("hd graphics")
+        || lower.contains("iris xe")
+        || lower.contains("iris plus")
+        || lower.contains("apu")
+        || lower.contains("integrated")
+        || (vendor == "Intel" && !lower.contains("arc a"));
+
+    (vendor, is_igpu)
+}
+
+#[cfg(windows)]
+fn detect_windows_gpu_registry() -> Option<(String, Option<u64>)> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let class_key = hklm
+        .open_subkey(
+            r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}",
+        )
+        .ok()?;
+
+    let mut fallback: Option<(String, Option<u64>)> = None;
+    for idx in 0..8 {
+        let sub_name = format!("{idx:04}");
+        let Ok(sub) = class_key.open_subkey(&sub_name) else {
+            continue;
+        };
+        let Ok(desc) = sub.get_value::<String, _>("DriverDesc") else {
+            continue;
+        };
+        let desc_trim = desc.trim().to_string();
+        if desc_trim.is_empty() {
+            continue;
+        }
+        let vram_mb = sub
+            .get_value::<u64, _>("HardwareInformation.qwMemorySize")
+            .ok()
+            .or_else(|| {
+                sub.get_value::<u32, _>("HardwareInformation.MemorySize")
+                    .ok()
+                    .map(|b| b as u64)
+            })
+            .map(|b| b / (1024 * 1024))
+            .filter(|&mb| mb > 0);
+
+        let lower = desc_trim.to_ascii_lowercase();
+        if !lower.contains("microsoft basic") && !lower.contains("virtual") {
+            let (_vendor, is_igpu) = classify_gpu(&desc_trim);
+            if !is_igpu {
+                return Some((desc_trim, vram_mb));
+            }
+            if fallback.is_none() {
+                fallback = Some((desc_trim, vram_mb));
+            }
+        } else if fallback.is_none() {
+            fallback = Some((desc_trim, vram_mb));
+        }
+    }
+    fallback
+}
+
+#[cfg(not(windows))]
+fn detect_windows_gpu_registry() -> Option<(String, Option<u64>)> {
+    None
+}
+
+#[cfg(windows)]
+fn detect_windows_gpu_cim() -> (String, Option<u64>) {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let out = Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_VideoController | Select-Object -First 1 Name, AdapterRAM | ConvertTo-Json -Compress",
+        ])
+        .output();
+
+    if let Ok(output) = out {
+        if output.status.success() {
+            if let Ok(text) = String::from_utf8(output.stdout) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+                    let name = val["Name"]
+                        .as_str()
+                        .unwrap_or("Standard Display Adapter")
+                        .trim()
+                        .to_string();
+                    let vram = val["AdapterRAM"]
+                        .as_u64()
+                        .map(|b| b / (1024 * 1024))
+                        .filter(|&mb| mb > 0);
+                    return (name, vram);
+                }
+            }
+        }
+    }
+    ("Windows Display Adapter".to_string(), None)
+}
+
+#[cfg(not(windows))]
+fn detect_windows_gpu_cim() -> (String, Option<u64>) {
+    ("Generic GPU".to_string(), None)
+}
+
+#[cfg(windows)]
+fn detect_storage_type_fast() -> String {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    if let Ok(nvme_enum) = hklm.open_subkey(r"SYSTEM\CurrentControlSet\Services\stornvme\Enum") {
+        if let Ok(count) = nvme_enum.get_value::<u32, _>("Count") {
+            if count > 0 {
+                return "NVMe SSD".to_string();
+            }
+        }
+    }
+    "SSD".to_string()
+}
+
+#[cfg(not(windows))]
+fn detect_storage_type_fast() -> String {
+    "SSD".to_string()
+}
+
+#[cfg(windows)]
+fn detect_storage_type_cim() -> String {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let out = Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-PhysicalDisk | Select-Object -First 1 BusType, MediaType | ConvertTo-Json -Compress)",
+        ])
+        .output();
+    if let Ok(output) = out {
+        if output.status.success() {
+            if let Ok(text) = String::from_utf8(output.stdout) {
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("nvme") || lower.contains("17") {
+                    return "NVMe SSD".to_string();
+                }
+                if lower.contains("ssd") || lower.contains("4") {
+                    return "SSD".to_string();
+                }
+                if lower.contains("hdd") || lower.contains("3") {
+                    return "HDD".to_string();
+                }
+            }
+        }
+    }
+    detect_storage_type_fast()
+}
+
+#[cfg(not(windows))]
+fn detect_storage_type_cim() -> String {
+    "SSD".to_string()
+}
