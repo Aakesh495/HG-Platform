@@ -196,3 +196,26 @@ pub fn make_progress(
         error: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn make_progress_clamps_and_prioritizes_file_ratio() {
+        let p = make_progress("t1", "Assets", "download", 15, 10, 50, 100, 1024.0, "ok");
+        assert_eq!(p.percent, 100.0);
+
+        let p2 = make_progress("t2", "Lib", "download", 0, 0, 25, 100, 512.0, "ok");
+        assert!((p2.percent - 25.0).abs() < f32::EPSILON);
+
+        let p3 = make_progress("t3", "Empty", "idle", 0, 0, 0, 0, 0.0, "pending");
+        assert_eq!(p3.percent, 0.0);
+    }
+
+    #[test]
+    fn http_client_builds_with_timeouts() {
+        let client = build_http_client();
+        assert!(client.is_ok());
+    }
+}

@@ -917,7 +917,7 @@ pub fn trigger_launch(state: &mut AppState, mut inst: crate::database::models::I
                         let mut saw_first = false;
                         let mut saw_win = false;
                         let mut saw_menu = false;
-                        for line in BufReader::new(out).lines().flatten() {
+                        for line in BufReader::new(out).lines().map_while(Result::ok) {
                             let elapsed_ms = click_t0.elapsed().as_secs_f64() * 1000.0;
                             if !saw_first {
                                 saw_first = true;
@@ -992,7 +992,7 @@ pub fn trigger_launch(state: &mut AppState, mut inst: crate::database::models::I
                 let h_err = stderr.map(|err| {
                     std::thread::spawn(move || {
                         use std::io::{BufRead, BufReader};
-                        for line in BufReader::new(err).lines().flatten() {
+                        for line in BufReader::new(err).lines().map_while(Result::ok) {
                             logs_err.push("MC_STDERR", &line);
                             let _ = tx_err.send(AppEvent::GameLogLine(format!("[STDERR] {line}")));
                         }

@@ -10,12 +10,12 @@ use tracing::{info, warn};
 pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 3;
 pub const CURRENT_DB_SCHEMA_VERSION: u32 = 3;
 
-/// Creates a verified backup of `db_path` before applying schema or data migrations.
+/// Creates a WAL-consistent verified backup of `db_path` using SQLite's online backup API.
 pub fn backup_existing_database(db_path: &Path) -> Result<Option<PathBuf>> {
     if !db_path.exists() {
         return Ok(None);
     }
-    let ts = Utc::now().format("%Y%m%d-%H%M%S");
+    let ts = Utc::now().format("%Y%m%d-%H%M%S-%3f");
     let backup_name = format!(
         "{}.migration-{}.bak",
         db_path
@@ -25,27 +25,78 @@ pub fn backup_existing_database(db_path: &Path) -> Result<Option<PathBuf>> {
         ts
     );
     let backup_path = db_path.with_file_name(backup_name);
-    fs::copy(db_path, &backup_path)?;
-    info!("Created database backup at {}", backup_path.display());
+
+    let src = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .or_else(|_| Connection::open(db_path))?;
+    let mut dst = Connection::open(&backup_path)?;
+    {
+        let backup = rusqlite::backup::Backup::new(&src, &mut dst)?;
+        backup.run_to_completion(100, std::time::Duration::from_millis(5), None)?;
+    }
+    // Verify the backup file itself before trusting it for rollback.
+    let check: String = dst.query_row("PRAGMA quick_check(1);", [], |r| r.get(0))?;
+    if !check.eq_ignore_ascii_case("ok") {
+        drop(dst);
+        let _ = fs::remove_file(&backup_path);
+        return Err(anyhow!("Backup integrity check failed: {check}"));
+    }
+    info!(
+        "Created WAL-consistent verified database backup at {}",
+        backup_path.display()
+    );
     Ok(Some(backup_path))
 }
 
-/// Restores `db_path` from `backup_path` if migration fails.
+/// Restores `db_path` from `backup_path` if migration fails, removing stale WAL sidecars.
 pub fn rollback_database(db_path: &Path, backup_path: &Path) -> Result<()> {
-    if backup_path.exists() {
-        fs::copy(backup_path, db_path)?;
-        warn!("Rolled back database from {}", backup_path.display());
+    if !backup_path.exists() {
+        return Err(anyhow!(
+            "Cannot rollback: backup file missing at {}",
+            backup_path.display()
+        ));
     }
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = db_path.with_file_name(format!(
+            "{}{suffix}",
+            db_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("hg-launcher.db")
+        ));
+        if sidecar.exists() {
+            let _ = fs::remove_file(&sidecar);
+        }
+    }
+    fs::copy(backup_path, db_path)?;
+    warn!("Rolled back database from {}", backup_path.display());
     Ok(())
 }
 
-/// Runs schema creation and idempotent column migrations matching HG-Launcher v1.1.0.
-pub fn apply_schema_migrations(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        r#"
-        PRAGMA journal_mode = WAL;
-        PRAGMA foreign_keys = ON;
+/// Returns true strictly for SQLite's duplicate-column error on idempotent `ALTER TABLE ADD COLUMN`.
+pub fn is_duplicate_column_error(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(_, Some(msg)) => {
+            msg.to_ascii_lowercase().contains("duplicate column name")
+        }
+        other => other
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("duplicate column name"),
+    }
+}
 
+/// Runs schema creation and transactional idempotent column migrations matching HG-Launcher v1.1.0.
+pub fn apply_schema_migrations(conn: &Connection) -> Result<()> {
+    // WAL pragma must run outside an active transaction in SQLite.
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+
+    let result: Result<()> = (|| {
+        conn.execute_batch(
+            r#"
         CREATE TABLE IF NOT EXISTS accounts (
           id TEXT PRIMARY KEY,
           type TEXT NOT NULL,
@@ -202,37 +253,50 @@ pub fn apply_schema_migrations(conn: &Connection) -> Result<()> {
           created_at INTEGER NOT NULL
         );
         "#,
-    )?;
+        )?;
 
-    let alter_statements = [
-        "ALTER TABLE installations ADD COLUMN jvm_preset TEXT",
-        "ALTER TABLE benchmarks ADD COLUMN simulation_distance INTEGER DEFAULT 8",
-        "ALTER TABLE benchmarks ADD COLUMN mod_count INTEGER DEFAULT 0",
-        "ALTER TABLE benchmarks ADD COLUMN frame_time_samples_ms TEXT",
-        "ALTER TABLE skins ADD COLUMN source TEXT NOT NULL DEFAULT 'imported'",
-        "ALTER TABLE skins ADD COLUMN category TEXT NOT NULL DEFAULT 'General'",
-        "ALTER TABLE skins ADD COLUMN creator TEXT",
-        "ALTER TABLE skins ADD COLUMN remote_id TEXT",
-        "ALTER TABLE skins ADD COLUMN remote_provider TEXT",
-        "ALTER TABLE skins ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE skins ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE skins ADD COLUMN last_used_at INTEGER",
-        "ALTER TABLE skins ADD COLUMN deleted_at INTEGER",
-        "ALTER TABLE skins ADD COLUMN thumb_path TEXT",
-        "ALTER TABLE skins ADD COLUMN source_url TEXT",
-        "ALTER TABLE skins ADD COLUMN legacy_converted INTEGER NOT NULL DEFAULT 0",
-    ];
-    for stmt in alter_statements {
-        let _ = conn.execute(stmt, []);
+        let alter_statements = [
+            "ALTER TABLE installations ADD COLUMN jvm_preset TEXT",
+            "ALTER TABLE benchmarks ADD COLUMN simulation_distance INTEGER DEFAULT 8",
+            "ALTER TABLE benchmarks ADD COLUMN mod_count INTEGER DEFAULT 0",
+            "ALTER TABLE benchmarks ADD COLUMN frame_time_samples_ms TEXT",
+            "ALTER TABLE skins ADD COLUMN source TEXT NOT NULL DEFAULT 'imported'",
+            "ALTER TABLE skins ADD COLUMN category TEXT NOT NULL DEFAULT 'General'",
+            "ALTER TABLE skins ADD COLUMN creator TEXT",
+            "ALTER TABLE skins ADD COLUMN remote_id TEXT",
+            "ALTER TABLE skins ADD COLUMN remote_provider TEXT",
+            "ALTER TABLE skins ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE skins ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE skins ADD COLUMN last_used_at INTEGER",
+            "ALTER TABLE skins ADD COLUMN deleted_at INTEGER",
+            "ALTER TABLE skins ADD COLUMN thumb_path TEXT",
+            "ALTER TABLE skins ADD COLUMN source_url TEXT",
+            "ALTER TABLE skins ADD COLUMN legacy_converted INTEGER NOT NULL DEFAULT 0",
+        ];
+        for stmt in alter_statements {
+            if let Err(err) = conn.execute(stmt, []) {
+                if !is_duplicate_column_error(&err) {
+                    return Err(anyhow!("Migration statement failed ({stmt}): {err}"));
+                }
+            }
+        }
+
+        conn.execute_batch(&format!(
+            "PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION};"
+        ))?;
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        let _ = conn.execute_batch("ROLLBACK;");
+        return Err(err);
     }
+    conn.execute_batch("COMMIT;")?;
 
     let check: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
     if !check.eq_ignore_ascii_case("ok") {
         return Err(anyhow!("SQLite integrity check failed: {check}"));
     }
-    conn.execute_batch(&format!(
-        "PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION};"
-    ))?;
 
     Ok(())
 }
@@ -397,4 +461,70 @@ pub fn migrate_settings_json(raw: &Value, defaults: &LauncherSettings) -> (Launc
     };
 
     (settings, raw_version < CURRENT_SETTINGS_SCHEMA_VERSION)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_column_error_detection_is_strict() {
+        let dup = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(1),
+            Some("duplicate column name: jvm_preset".into()),
+        );
+        assert!(is_duplicate_column_error(&dup));
+
+        let locked = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(5),
+            Some("database is locked".into()),
+        );
+        assert!(!is_duplicate_column_error(&locked));
+    }
+
+    #[test]
+    fn wal_online_backup_integrity_and_rollback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("hg-launcher.db");
+        let conn = Connection::open(&db_path).expect("open");
+        apply_schema_migrations(&conn).expect("migrate fresh");
+        // Re-running migration must succeed idempotently.
+        apply_schema_migrations(&conn).expect("re-migrate idempotent");
+
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('k', 'wal-value')",
+            [],
+        )
+        .expect("insert");
+        // Backup while writer connection is still open in WAL mode.
+        let bak = backup_existing_database(&db_path)
+            .expect("backup ok")
+            .expect("backup path");
+        assert!(bak.is_file());
+
+        // Mutate live DB, then roll back from backup and verify state restored.
+        conn.execute(
+            "UPDATE settings SET value = 'corrupted-edit' WHERE key = 'k'",
+            [],
+        )
+        .expect("update");
+        drop(conn);
+
+        rollback_database(&db_path, &bak).expect("rollback ok");
+        let restored = Connection::open(&db_path).expect("reopen");
+        let val: String = restored
+            .query_row("SELECT value FROM settings WHERE key = 'k'", [], |r| {
+                r.get(0)
+            })
+            .expect("select");
+        assert_eq!(val, "wal-value");
+    }
+
+    #[test]
+    fn corrupted_database_fails_integrity_and_backup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bad_db = dir.path().join("corrupt.db");
+        fs::write(&bad_db, b"this is definitely not a valid sqlite database").expect("write");
+        assert!(backup_existing_database(&bad_db).is_err());
+    }
 }

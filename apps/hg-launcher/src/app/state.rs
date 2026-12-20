@@ -26,8 +26,8 @@ use chrono::Utc;
 use reqwest::Client;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -195,14 +195,69 @@ pub enum AppEvent {
     },
 }
 
+pub const EVENT_CHANNEL_CAPACITY: usize = 512;
+
+/// Bounded event channel wrapper preventing unbounded memory growth while tracking saturation.
+/// Uses `try_send` so workers and shutdown paths can never deadlock if the UI stops draining.
+#[derive(Clone)]
+pub struct BoundedEventSender {
+    inner: mpsc::Sender<AppEvent>,
+    dropped_count: Arc<AtomicU64>,
+    saturation_events: Arc<AtomicU64>,
+}
+
+impl BoundedEventSender {
+    pub fn new(capacity: usize) -> (Self, mpsc::Receiver<AppEvent>) {
+        let (inner, rx) = mpsc::channel(capacity.max(16));
+        (
+            Self {
+                inner,
+                dropped_count: Arc::new(AtomicU64::new(0)),
+                saturation_events: Arc::new(AtomicU64::new(0)),
+            },
+            rx,
+        )
+    }
+
+    pub fn send(&self, event: AppEvent) -> Result<(), &'static str> {
+        match self.inner.try_send(event) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.saturation_events.fetch_add(1, Ordering::Relaxed);
+                self.dropped_count.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    "Event channel full (capacity {EVENT_CHANNEL_CAPACITY}); dropped event"
+                );
+                Err("event channel full")
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err("event channel closed"),
+        }
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped_count.load(Ordering::Relaxed)
+    }
+
+    pub fn saturation_events(&self) -> u64 {
+        self.saturation_events.load(Ordering::Relaxed)
+    }
+}
+
+struct TelemetryWorkerControl {
+    signal: Mutex<(bool, bool)>, // (sample_requested, shutdown)
+    cv: Condvar,
+}
+
 pub struct AppState {
     pub data_dir: PathBuf,
     pub db: LauncherDatabase,
     pub protector: SecretProtector,
     pub http: Client,
     pub runtime: Arc<Runtime>,
-    pub tx: mpsc::UnboundedSender<AppEvent>,
-    pub rx: mpsc::UnboundedReceiver<AppEvent>,
+    pub tx: BoundedEventSender,
+    pub rx: mpsc::Receiver<AppEvent>,
+    telemetry_ctrl: Arc<TelemetryWorkerControl>,
+    telemetry_thread: Option<std::thread::JoinHandle<()>>,
 
     pub active_tab: NavTab,
     pub settings: LauncherSettings,
@@ -421,7 +476,41 @@ impl AppState {
 
         let http = build_http_client()?;
         let runtime = Arc::new(Runtime::new()?);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = BoundedEventSender::new(EVENT_CHANNEL_CAPACITY);
+        let telemetry_ctrl = Arc::new(TelemetryWorkerControl {
+            signal: Mutex::new((false, false)),
+            cv: Condvar::new(),
+        });
+        let telemetry_thread = {
+            let ctrl = telemetry_ctrl.clone();
+            let tx_tel = tx.clone();
+            std::thread::Builder::new()
+                .name("hg-telemetry".to_string())
+                .spawn(move || loop {
+                    let should_sample = {
+                        let mut guard = ctrl.signal.lock().unwrap_or_else(|e| e.into_inner());
+                        while !guard.0 && !guard.1 {
+                            guard = ctrl.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if guard.1 {
+                            return;
+                        }
+                        guard.0 = false;
+                        true
+                    };
+                    if should_sample {
+                        let sample = crate::core::sample_live_telemetry();
+                        let _ = tx_tel.send(AppEvent::SystemTelemetrySample {
+                            cpu_percent: sample.cpu_percent,
+                            ram_used_mb: sample.ram_used_mb,
+                            ram_total_mb: sample.ram_total_mb,
+                            available_ram_mb: sample.available_ram_mb,
+                            heavy_processes: sample.heavy_processes,
+                        });
+                    }
+                })
+                .ok()
+        };
         let logs = MemoryLogStore::default();
         logs.push(
             "INFO",
@@ -462,6 +551,8 @@ impl AppState {
             runtime,
             tx,
             rx,
+            telemetry_ctrl,
+            telemetry_thread,
             active_tab: NavTab::Home,
             settings,
             accounts,
@@ -657,7 +748,7 @@ impl AppState {
         let tx_rt = self.tx.clone();
         self.runtime.spawn(async move {
             mgr.register(java_adapter).await;
-            mgr.register(Arc::new(hg_runtime_native::NativeRuntimeAdapter::new(
+            mgr.register(Arc::new(hg_native_client::NativeRuntimeAdapter::new(
                 native_override,
             )))
             .await;
@@ -678,17 +769,13 @@ impl AppState {
             }
         }
         self.heavy_processes_loading = true;
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let sample = crate::core::sample_live_telemetry();
-            let _ = tx.send(AppEvent::SystemTelemetrySample {
-                cpu_percent: sample.cpu_percent,
-                ram_used_mb: sample.ram_used_mb,
-                ram_total_mb: sample.ram_total_mb,
-                available_ram_mb: sample.available_ram_mb,
-                heavy_processes: sample.heavy_processes,
-            });
-        });
+        let mut guard = self
+            .telemetry_ctrl
+            .signal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.0 = true;
+        self.telemetry_ctrl.cv.notify_one();
     }
 
     pub fn rescan_java_async(&self) {
@@ -1239,6 +1326,23 @@ impl AppState {
     }
 }
 
+impl Drop for AppState {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .telemetry_ctrl
+                .signal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.1 = true;
+            self.telemetry_ctrl.cv.notify_all();
+        }
+        if let Some(handle) = self.telemetry_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn collect_installation_context(inst: &Installation) -> AppEvent {
     let game_dir = std::path::Path::new(&inst.game_dir);
     let worlds = crate::minecraft::list_worlds(game_dir).unwrap_or_default();
@@ -1258,5 +1362,25 @@ fn collect_installation_context(inst: &Installation) -> AppEvent {
         compat_report,
         doctor_findings,
         config_files,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_event_channel_tracks_saturation_and_never_deadlocks() {
+        let (tx, mut rx) = BoundedEventSender::new(16);
+        for i in 0..20 {
+            let _ = tx.send(AppEvent::Toast(format!("msg-{i}"), false));
+        }
+        assert!(tx.dropped_count() >= 4);
+        assert!(tx.saturation_events() >= 4);
+        let mut received = 0usize;
+        while rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, 16);
     }
 }

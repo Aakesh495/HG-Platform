@@ -1,35 +1,29 @@
-# HG Platform — License Inventory (Phase 1)
+# HG Platform — License Inventory (Phase 1.1)
 
-## Workspace License Matrix
+## Workspace License Matrix (15 Members)
 
-| Layer | Crates | License |
-|---|---|---|
-| **HG Launcher & Platform** | `apps/hg-launcher`, `crates/hg-*`, `runtimes/hg-runtime-java` | **`MIT`** (`LICENSES/MIT.txt`) |
-| **HG Engine Foundations** | `engines/hg-simd`, `engines/hg-chunk-store`, `engines/hg-performance` | **`LGPL-3.0-or-later`** (`LICENSES/LGPL-3.0.txt`, `LICENSES/GPL-3.0.txt`) |
-| **HG Native Runtime Binary** | `runtimes/hg-runtime-native` (`hg-native.exe`) | **`LGPL-3.0-or-later`** (links `engines/hg-*`) |
+| Layer | Crates | Edition | License | Notes |
+|---|---|---|---|---|
+| **HG Launcher Shell** | `apps/hg-launcher` (`HG-Launcher-Rust.exe`) | `2021` | `MIT` | Zero dependency on `engines/*` (neither linked nor in Cargo lock graph via `hg-native-client`) |
+| **HG Platform Crates** | `crates/hg-platform-core`, `hg-security`, `hg-logging`, `hg-network`, `hg-hardware`, `hg-ipc`, `hg-runtime-api`, `hg-runtime-manager` | `2021` | `MIT` | Original HG code |
+| **HG Java Runtime Adapter** | `runtimes/hg-runtime-java` | `2021` | `MIT` | Original HG code |
+| **HG Native Client Adapter** | `runtimes/hg-native-client` | `2021` | `MIT` | IPC client + Windows Job Object supervisor only; **zero** `engines/*` dependencies |
+| **HG Engine Foundations** | `engines/hg-simd`, `engines/hg-chunk-store`, `engines/hg-performance` | `2024` / `2024` / `2021` | `LGPL-3.0-or-later` | Selectively adapted from upstream `c2fa48c53ba54f2202b08cdba0fbcaf7ced29711` |
+| **HG Native Runtime Binary** | `runtimes/hg-native-bin` (`hg-native.exe`) | `2021` | **`LGPL-3.0-or-later`** | Standalone process linking the three `LGPL-3.0-or-later` engine crates |
 
-## Key Direct Third-Party Crates (`Cargo.toml`)
+## Direct Third-Party Crates Added in Phase 1.1
 
-| Crate | Used By | License Class | Status |
+| Crate | Used By | License | Status |
 |---|---|---|---|
-| `eframe` / `egui` / `egui_extras` | `hg-launcher` | `MIT OR Apache-2.0` | Approved |
-| `tokio` | Platform + `hg-ipc` + runtimes | `MIT` | Approved |
-| `async-trait` | `hg-runtime-*` | `MIT OR Apache-2.0` | Approved |
-| `xxhash-rust` (`xxh3`) | `hg-chunk-store` | `BSL-1.0` | Approved |
-| `reqwest` (`rustls-tls`) | `hg-network`, `hg-launcher` | `MIT OR Apache-2.0` | Approved |
-| `serde` / `serde_json` | Workspace | `MIT OR Apache-2.0` | Approved |
-| `rusqlite` (`bundled`) | `hg-launcher` | `MIT` (SQLite: Public Domain) | Approved |
-| `sysinfo` | `hg-hardware` | `MIT` | Approved |
-| `tracing` / `tracing-subscriber` | `hg-logging` | `MIT` | Approved |
-| `anyhow` / `thiserror` | Workspace | `MIT OR Apache-2.0` | Approved |
-| `image` / `zip` / `flate2` | `hg-security`, `hg-launcher` | `MIT` / `Apache-2.0` | Approved |
-| `aes-gcm` / `sha1` / `sha2` / `md-5` / `hex` / `base64` / `rand` | `hg-security`, `hg-launcher` | `MIT OR Apache-2.0` | Approved |
-| `windows-sys` / `winreg` | `hg-security`, `hg-hardware`, `hg-launcher` | `MIT OR Apache-2.0` / `MIT` | Approved |
+| `subtle` (`2.6.1`) | `hg-ipc` | `BSD-3-Clause` | Approved (constant-time token comparison) |
+| `rand` (`0.8`) | `hg-ipc` (already in workspace) | `MIT OR Apache-2.0` | Approved (`OsRng` CSPRNG) |
+| `rusqlite` (`backup` feature) | `hg-launcher` (already in workspace) | `MIT` (SQLite: Public Domain) | Approved (WAL-consistent online backup) |
+| `windows-sys` (`Win32_Security*`, `Win32_System_JobObjects`, `Win32_System_Pipes`, etc.) | `hg-ipc`, `hg-native-client` | `MIT OR Apache-2.0` | Approved |
 
 ## Unapproved / Deferred Components
 
 | Component | License | Status |
 |---|---|---|
-| `dxcompiler.dll` (Microsoft DXC) | Microsoft Software License Terms + LLVM/NCSA | Deferred — requires legal review |
+| `dxcompiler.dll` | Microsoft Software License Terms + LLVM/NCSA | Deferred — requires legal review |
 | `kemar.mhr` HRTF dataset | `LGPL-2.0-or-later` + citation | Deferred to Audio Engine phase |
 | Historical removed GPL/derived ports | `GPL-2.0` / `LGPL-3.0` | Permanently excluded |

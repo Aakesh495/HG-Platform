@@ -410,11 +410,6 @@ pub fn extract_zip_safely(
             continue;
         }
 
-        total_bytes = total_bytes.saturating_add(entry.size());
-        if total_bytes > opts.max_total_bytes {
-            return Err(anyhow!("Archive exceeds max extracted size limit"));
-        }
-
         if target.exists() && !opts.allow_overwrite {
             continue;
         }
@@ -423,7 +418,17 @@ pub fn extract_zip_safely(
             fs::create_dir_all(parent)?;
         }
         let mut outfile = File::create(&target)?;
-        io::copy(&mut entry, &mut outfile)?;
+        let remaining = opts.max_total_bytes.saturating_sub(total_bytes);
+        let written = io::copy(
+            &mut (&mut entry).take(remaining.saturating_add(1)),
+            &mut outfile,
+        )?;
+        if written > remaining {
+            drop(outfile);
+            let _ = fs::remove_file(&target);
+            return Err(anyhow!("Archive exceeds max extracted size limit"));
+        }
+        total_bytes = total_bytes.saturating_add(written);
         extracted += 1;
     }
     Ok(extracted)
@@ -477,6 +482,7 @@ pub fn is_trusted_content_url(raw_url: &str) -> bool {
 pub fn redact_secrets(input: &str) -> String {
     static BEARER_RE: OnceLock<Regex> = OnceLock::new();
     static BLOB_RE: OnceLock<Regex> = OnceLock::new();
+    static KV_RE: OnceLock<Regex> = OnceLock::new();
 
     let bearer_re = BEARER_RE.get_or_init(|| {
         Regex::new(r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*").expect("valid bearer regex")
@@ -484,10 +490,17 @@ pub fn redact_secrets(input: &str) -> String {
     let blob_re = BLOB_RE.get_or_init(|| {
         Regex::new(r"\b(dpapi|rustdpapi|aes):[A-Za-z0-9+/=:]+\b").expect("valid blob regex")
     });
+    let kv_re = KV_RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)((?:session_token|access_token|accessToken|api_key|apiKey)["']?\s*[:=]\s*["']?)[A-Za-z0-9\-._~+/=]{8,}"#,
+        )
+        .expect("valid kv regex")
+    });
 
     let after_bearer = bearer_re.replace_all(input, "${1}[REDACTED]");
-    blob_re
-        .replace_all(&after_bearer, "[REDACTED_SECRET]")
+    let after_blob = blob_re.replace_all(&after_bearer, "[REDACTED_SECRET]");
+    kv_re
+        .replace_all(&after_blob, "${1}[REDACTED]")
         .into_owned()
 }
 

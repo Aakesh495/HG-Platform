@@ -182,7 +182,7 @@ fn test_performance_bundles_and_jvm_args() {
     assert_eq!(EXTENDED_PERFORMANCE_MOD_SLUGS.len(), 7);
 
     let heap = calculate_recommended_heap_mb(16384, 12000, true);
-    assert!(heap >= 4096 && heap <= 6144);
+    assert!((4096..=6144).contains(&heap));
 
     let args = build_jvm_args(
         4096,

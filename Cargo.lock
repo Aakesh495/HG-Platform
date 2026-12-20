@@ -1874,11 +1874,15 @@ dependencies = [
 name = "hg-ipc"
 version = "0.1.0"
 dependencies = [
+ "rand 0.8.8",
  "serde",
  "serde_json",
+ "subtle",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1898,12 +1902,12 @@ dependencies = [
  "hg-hardware",
  "hg-ipc",
  "hg-logging",
+ "hg-native-client",
  "hg-network",
  "hg-platform-core",
  "hg-runtime-api",
  "hg-runtime-java",
  "hg-runtime-manager",
- "hg-runtime-native",
  "hg-security",
  "image",
  "md-5",
@@ -1919,6 +1923,7 @@ dependencies = [
  "sha1",
  "sha2",
  "sysinfo",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -1942,6 +1947,34 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "hg-native-bin"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hg-chunk-store",
+ "hg-ipc",
+ "hg-logging",
+ "hg-performance",
+ "hg-platform-core",
+ "hg-simd",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "hg-native-client"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hg-ipc",
+ "hg-runtime-api",
+ "tokio",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2000,26 +2033,6 @@ dependencies = [
  "async-trait",
  "hg-logging",
  "hg-runtime-api",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "hg-runtime-native"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "hg-chunk-store",
- "hg-ipc",
- "hg-logging",
- "hg-performance",
- "hg-platform-core",
- "hg-runtime-api",
- "hg-simd",
- "serde",
- "serde_json",
- "tempfile",
  "tokio",
  "uuid",
 ]

@@ -85,14 +85,19 @@ pub fn append_log_file(data_dir: &Path, level: &str, msg: &str) {
 /// Appends a redacted, timestamped diagnostic line to `<data_dir>/logs/<file_name>`
 /// with automatic 5 MiB rollover (`<file_name>.1`).
 pub fn append_named_log_file(data_dir: &Path, file_name: &str, level: &str, msg: &str) {
+    static ROTATE_LOCK: Mutex<()> = Mutex::new(());
+    let Ok(safe_name) = hg_security::sanitize_file_name(file_name) else {
+        return;
+    };
+    let _guard = ROTATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let log_dir = data_dir.join("logs");
     if fs::create_dir_all(&log_dir).is_err() {
         return;
     }
-    let log_path = log_dir.join(file_name);
+    let log_path = log_dir.join(&safe_name);
     if let Ok(meta) = fs::metadata(&log_path) {
         if meta.len() >= MAX_LOG_BYTES {
-            let rotated = log_dir.join(format!("{file_name}.1"));
+            let rotated = log_dir.join(format!("{safe_name}.1"));
             let _ = fs::rename(&log_path, rotated);
         }
     }

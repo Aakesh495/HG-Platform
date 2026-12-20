@@ -1,7 +1,11 @@
 use hg_chunk_store::sector::{SectorOptions, SectorStore};
 use hg_chunk_store::vfs::{RealVfs, SyncMode};
 use hg_chunk_store::{Key, RecordStore};
-use hg_ipc::{read_frame, write_frame, IpcCommand, IpcRequest, IpcResponse, PROTOCOL_VERSION};
+use hg_ipc::{
+    read_frame_timeout, sanitize_log_field, validate_confined_dir, write_frame_timeout, IpcCommand,
+    IpcRequest, IpcResponse, SessionValidator, DEFAULT_IPC_TIMEOUT, DEFAULT_SERVER_READ_TIMEOUT,
+    DEFAULT_SESSION_TTL, PROTOCOL_VERSION, SESSION_TOKEN_ENV_VAR,
+};
 use hg_logging::append_named_log_file;
 use hg_performance::{Counter, Gauge, Registry, SlowRecord, SlowRing, TimingRecorder};
 use hg_platform_core::PlatformPaths;
@@ -61,23 +65,34 @@ struct RuntimeServerState {
     initialized: bool,
     running: bool,
     profile_id: Option<String>,
+    base_data_dir: PathBuf,
     data_dir: Option<PathBuf>,
     last_heartbeat_seq: u64,
+    last_store_error: Option<String>,
     simd: hg_simd::SimdCapabilitiesReport,
     chunk_store: Option<SectorStore>,
+    session_validator: SessionValidator,
     metrics: RuntimeMetrics,
 }
 
 impl RuntimeServerState {
-    fn new(data_dir: PathBuf) -> Self {
+    fn new(base_data_dir: PathBuf, pre_shared_token: Option<String>) -> Self {
+        let mut session_validator = SessionValidator::new(DEFAULT_SESSION_TTL);
+        if let Some(tok) = pre_shared_token {
+            // Invalid env token fails closed rather than silently disabling auth.
+            let _ = session_validator.establish(&tok);
+        }
         Self {
             initialized: false,
             running: false,
             profile_id: None,
-            data_dir: Some(data_dir),
+            data_dir: Some(base_data_dir.clone()),
+            base_data_dir,
             last_heartbeat_seq: 0,
+            last_store_error: None,
             simd: hg_simd::detect_capabilities_report(),
             chunk_store: None,
+            session_validator,
             metrics: RuntimeMetrics::new(),
         }
     }
@@ -93,18 +108,27 @@ impl RuntimeServerState {
     }
 
     fn store_stats_json(&self) -> serde_json::Value {
-        match self.chunk_store.as_ref().and_then(|s| s.stats().ok()) {
-            Some(st) => json!({
+        match self.chunk_store.as_ref().map(|s| s.stats()) {
+            Some(Ok(st)) => json!({
                 "ready": true,
                 "records": st.records,
                 "liveBytes": st.live_bytes,
                 "fileBytes": st.file_bytes,
+                "lastError": self.last_store_error,
+            }),
+            Some(Err(e)) => json!({
+                "ready": false,
+                "records": 0,
+                "liveBytes": 0,
+                "fileBytes": 0,
+                "lastError": e.to_string(),
             }),
             None => json!({
                 "ready": false,
                 "records": 0,
                 "liveBytes": 0,
                 "fileBytes": 0,
+                "lastError": self.last_store_error,
             }),
         }
     }
@@ -142,17 +166,32 @@ fn parse_args() -> (Option<String>, PathBuf) {
 async fn main() {
     let started = Instant::now();
     let (pipe_opt, data_dir) = parse_args();
+    let pre_shared_token = std::env::var(SESSION_TOKEN_ENV_VAR)
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    // Clear inherited token from process environment once read.
+    std::env::remove_var(SESSION_TOKEN_ENV_VAR);
+
     let log = |lvl: &str, msg: &str| {
         append_named_log_file(&data_dir, "hg-native.log", lvl, msg);
     };
 
-    let mut state = RuntimeServerState::new(data_dir.clone());
+    let mut state = RuntimeServerState::new(data_dir.clone(), pre_shared_token.clone());
+    if pre_shared_token.is_some() && !state.session_validator.is_established() {
+        log(
+            "ERROR",
+            "Malformed session token supplied via environment; refusing to start.",
+        );
+        std::process::exit(6);
+    }
+
     log(
         "INFO",
         &format!(
-            "{RUNTIME_NAME} v{RUNTIME_VERSION} starting (IPC v{PROTOCOL_VERSION}, SIMD={} {}L)",
+            "{RUNTIME_NAME} v{RUNTIME_VERSION} starting (IPC v{PROTOCOL_VERSION}, SIMD={} {}L, preAuth={})",
             state.simd.active_isa.as_str(),
-            state.simd.f32_lanes
+            state.simd.f32_lanes,
+            state.session_validator.is_established()
         ),
     );
 
@@ -211,8 +250,11 @@ async fn main() {
     }
 
     if let Some(store) = state.chunk_store.take() {
-        let _ = store.sync();
+        if let Err(e) = store.sync() {
+            log("ERROR", &format!("Final chunk store sync failed: {e}"));
+        }
     }
+    state.session_validator.invalidate();
     log("INFO", &format!("{RUNTIME_NAME} shut down cleanly."));
 }
 
@@ -224,28 +266,87 @@ async fn handle_connection(
     log: &dyn Fn(&str, &str),
 ) -> bool {
     loop {
-        let req: IpcRequest = match read_frame(&mut stream).await {
-            Ok(r) => r,
-            Err(hg_ipc::IpcError::Disconnected) => return false,
-            Err(e) => {
-                state.metrics.errors.add(1);
-                log("WARN", &format!("Malformed or invalid IPC frame: {e}"));
-                let _ = write_frame(
-                    &mut stream,
-                    &IpcResponse::err("invalid", "INVALID_FRAME", e.to_string()),
-                )
-                .await;
-                return false;
-            }
-        };
+        let req: IpcRequest =
+            match read_frame_timeout(&mut stream, DEFAULT_SERVER_READ_TIMEOUT).await {
+                Ok(r) => r,
+                Err(hg_ipc::IpcError::Disconnected) => return false,
+                Err(hg_ipc::IpcError::Timeout(dur)) => {
+                    state.metrics.errors.add(1);
+                    log(
+                        "WARN",
+                        &format!("IPC frame read timed out after {dur:?}; closing peer"),
+                    );
+                    let _ = write_frame_timeout(
+                        &mut stream,
+                        &IpcResponse::err("timeout", "READ_TIMEOUT", "Frame read timed out"),
+                        DEFAULT_IPC_TIMEOUT,
+                    )
+                    .await;
+                    return false;
+                }
+                Err(e) => {
+                    state.metrics.errors.add(1);
+                    log("WARN", &format!("Malformed or invalid IPC frame: {e}"));
+                    let _ = write_frame_timeout(
+                        &mut stream,
+                        &IpcResponse::err("invalid", "INVALID_FRAME", e.to_string()),
+                        DEFAULT_IPC_TIMEOUT,
+                    )
+                    .await;
+                    return false;
+                }
+            };
 
         let req_started = Instant::now();
         if let Err(e) = req.validate() {
             state.metrics.errors.add(1);
             log("WARN", &format!("Rejected invalid IPC request: {e}"));
-            let _ = write_frame(
+            let _ = write_frame_timeout(
                 &mut stream,
                 &IpcResponse::err(req.request_id, "VALIDATION_ERROR", e.to_string()),
+                DEFAULT_IPC_TIMEOUT,
+            )
+            .await;
+            continue;
+        }
+
+        // Enforce session token authentication:
+        // - If established (via HG_NATIVE_SESSION_TOKEN env or prior INITIALIZE), every command must match.
+        // - If not yet established, only INITIALIZE carrying a valid token may establish the session.
+        let provided_token = req.effective_token();
+        if state.session_validator.is_established() {
+            if let Err(auth_err) = state.session_validator.verify(provided_token) {
+                state.metrics.errors.add(1);
+                let code = match &auth_err {
+                    hg_ipc::IpcError::Unauthorized { code, .. } => *code,
+                    _ => "UNAUTHORIZED",
+                };
+                log(
+                    "WARN",
+                    &format!("Rejected unauthorized IPC request: {code}"),
+                );
+                let _ = write_frame_timeout(
+                    &mut stream,
+                    &IpcResponse::err(req.request_id, code, auth_err.to_string()),
+                    DEFAULT_IPC_TIMEOUT,
+                )
+                .await;
+                continue;
+            }
+        } else if !matches!(req.command, IpcCommand::Initialize { .. }) {
+            state.metrics.errors.add(1);
+            log(
+                "WARN",
+                "Rejected unauthenticated command before session token establishment",
+            );
+            let _ = write_frame_timeout(
+                &mut stream,
+                &IpcResponse::err(
+                    req.request_id,
+                    "NOT_AUTHENTICATED",
+                    "Establish a session token via HG_NATIVE_SESSION_TOKEN or INITIALIZE first",
+                ),
+                DEFAULT_IPC_TIMEOUT,
             )
             .await;
             continue;
@@ -256,10 +357,9 @@ async fn handle_connection(
                 client_name,
                 client_version,
             } => {
-                log(
-                    "INFO",
-                    &format!("HELLO from {client_name} v{client_version}"),
-                );
+                let safe_name = sanitize_log_field(&client_name, 128);
+                let safe_ver = sanitize_log_field(&client_version, 64);
+                log("INFO", &format!("HELLO from {safe_name} v{safe_ver}"));
                 (
                     "hello",
                     IpcResponse::ok(
@@ -269,7 +369,7 @@ async fn handle_connection(
                             "runtimeName": RUNTIME_NAME,
                             "runtimeVersion": RUNTIME_VERSION,
                             "protocolVersion": PROTOCOL_VERSION,
-                            "mode": "phase-1-foundation",
+                            "mode": "phase-1.1-hardened",
                             "simd": state.simd_json(),
                         }),
                     ),
@@ -279,11 +379,63 @@ async fn handle_connection(
             IpcCommand::Initialize {
                 data_dir,
                 profile_id,
-                ..
+                session_token,
             } => {
-                let paths = PlatformPaths::from_root(PathBuf::from(&data_dir));
+                if !state.session_validator.is_established() {
+                    let tok = session_token.or_else(|| req.session_token.clone());
+                    match tok.as_deref() {
+                        Some(t) => {
+                            if let Err(e) = state.session_validator.establish(t) {
+                                state.metrics.errors.add(1);
+                                let _ = write_frame_timeout(
+                                    &mut stream,
+                                    &IpcResponse::err(
+                                        req.request_id,
+                                        "MALFORMED_TOKEN",
+                                        e.to_string(),
+                                    ),
+                                    DEFAULT_IPC_TIMEOUT,
+                                )
+                                .await;
+                                continue;
+                            }
+                        }
+                        None => {
+                            state.metrics.errors.add(1);
+                            let _ = write_frame_timeout(
+                                &mut stream,
+                                &IpcResponse::err(
+                                    req.request_id,
+                                    "MISSING_TOKEN",
+                                    "INITIALIZE requires a valid session_token",
+                                ),
+                                DEFAULT_IPC_TIMEOUT,
+                            )
+                            .await;
+                            continue;
+                        }
+                    }
+                }
+
+                // Confine requested data_dir to the runtime's canonicalized base_data_dir.
+                let confined = match validate_confined_dir(&data_dir, Some(&state.base_data_dir)) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        state.metrics.errors.add(1);
+                        log("WARN", &format!("Rejected unconfined data_dir: {e}"));
+                        let _ = write_frame_timeout(
+                            &mut stream,
+                            &IpcResponse::err(req.request_id, "PATH_VIOLATION", e.to_string()),
+                            DEFAULT_IPC_TIMEOUT,
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+                let paths = PlatformPaths::from_root(confined.clone());
                 if let Err(e) = paths.ensure_native_dirs() {
                     state.metrics.errors.add(1);
+                    state.last_store_error = Some(e.to_string());
                     (
                         "initialize",
                         IpcResponse::err(req.request_id, "INIT_FAILED", e.to_string()),
@@ -298,36 +450,56 @@ async fn handle_connection(
                     );
                     match store_res {
                         Ok(store) => {
-                            // Verify read/write durability of the integrated sector store on init
                             let probe_key = Key::chunk(0, 0);
-                            if store.read(probe_key).ok().flatten().is_none() {
-                                let _ = store.write(&[(probe_key, Some(b"HG_STORE_V1"))]);
-                                let _ = store.sync();
+                            let probe_result = match store.read(probe_key) {
+                                Ok(Some(_)) => Ok(()),
+                                Ok(None) => store
+                                    .write(&[(probe_key, Some(b"HG_STORE_V1"))])
+                                    .and_then(|_| store.sync()),
+                                Err(e) => Err(e),
+                            };
+                            if let Err(e) = probe_result {
+                                state.metrics.errors.add(1);
+                                let msg = format!("Chunk store probe failed: {e}");
+                                state.last_store_error = Some(msg.clone());
+                                log("ERROR", &msg);
+                                (
+                                    "initialize",
+                                    IpcResponse::err(req.request_id, "STORE_PROBE_FAILED", msg),
+                                    false,
+                                )
+                            } else {
+                                state.last_store_error = None;
+                                state.chunk_store = Some(store);
+                                state.initialized = true;
+                                state.data_dir = Some(confined);
+                                state.profile_id = profile_id;
+                                log("INFO", "Runtime and chunk sector store initialized");
+                                (
+                                    "initialize",
+                                    IpcResponse::ok(
+                                        req.request_id,
+                                        json!({
+                                            "initialized": true,
+                                            "nativeDir": paths.native_dir,
+                                            "chunkStore": state.store_stats_json(),
+                                        }),
+                                    ),
+                                    false,
+                                )
                             }
-                            state.chunk_store = Some(store);
-                            state.initialized = true;
-                            state.data_dir = Some(PathBuf::from(data_dir));
-                            state.profile_id = profile_id;
-                            log("INFO", "Runtime and chunk sector store initialized");
-                            (
-                                "initialize",
-                                IpcResponse::ok(
-                                    req.request_id,
-                                    json!({
-                                        "initialized": true,
-                                        "nativeDir": paths.native_dir,
-                                        "chunkStore": state.store_stats_json(),
-                                    }),
-                                ),
-                                false,
-                            )
                         }
                         Err(e) => {
                             state.metrics.errors.add(1);
+                            state.last_store_error = Some(e.to_string());
                             log("ERROR", &format!("Chunk store init failed: {e}"));
                             (
                                 "initialize",
-                                IpcResponse::err(req.request_id, "STORE_INIT_FAILED", e.to_string()),
+                                IpcResponse::err(
+                                    req.request_id,
+                                    "STORE_INIT_FAILED",
+                                    e.to_string(),
+                                ),
                                 false,
                             )
                         }
@@ -358,7 +530,7 @@ async fn handle_connection(
                     req.request_id,
                     json!({
                         "state": if state.running { "Running" } else if state.initialized { "Installed" } else { "Starting" },
-                        "healthy": true,
+                        "healthy": state.last_store_error.is_none(),
                         "uptimeMs": started.elapsed().as_millis() as u64,
                         "lastHeartbeatSeq": state.last_heartbeat_seq,
                         "simdIsa": state.simd.active_isa.as_str(),
@@ -381,7 +553,7 @@ async fn handle_connection(
                         req.request_id,
                         json!({
                             "seq": seq,
-                            "healthy": true,
+                            "healthy": state.last_store_error.is_none(),
                             "uptimeMs": started.elapsed().as_millis() as u64,
                             "timestamp": chrono::Utc::now().to_rfc3339(),
                             "ipcRequests": state.metrics.ipc_requests.get(),
@@ -418,7 +590,12 @@ async fn handle_connection(
             IpcCommand::Stop => {
                 state.running = false;
                 if let Some(store) = &state.chunk_store {
-                    let _ = store.sync();
+                    if let Err(e) = store.sync() {
+                        let msg = format!("Chunk store sync failed on STOP: {e}");
+                        state.last_store_error = Some(msg.clone());
+                        state.metrics.errors.add(1);
+                        log("ERROR", &msg);
+                    }
                 }
                 log("INFO", "Runtime stopped");
                 (
@@ -430,8 +607,14 @@ async fn handle_connection(
             IpcCommand::Shutdown => {
                 state.running = false;
                 if let Some(store) = state.chunk_store.take() {
-                    let _ = store.sync();
+                    if let Err(e) = store.sync() {
+                        let msg = format!("Chunk store sync failed on SHUTDOWN: {e}");
+                        state.last_store_error = Some(msg.clone());
+                        state.metrics.errors.add(1);
+                        log("ERROR", &msg);
+                    }
                 }
+                state.session_validator.invalidate();
                 log("INFO", "Graceful SHUTDOWN requested");
                 (
                     "shutdown",
@@ -441,7 +624,12 @@ async fn handle_connection(
             }
             IpcCommand::Error { code, message } => {
                 state.metrics.errors.add(1);
-                log("ERROR", &format!("Peer reported error [{code}]: {message}"));
+                let safe_code = sanitize_log_field(&code, 64);
+                let safe_msg = sanitize_log_field(&message, 512);
+                log(
+                    "ERROR",
+                    &format!("Peer reported error [{safe_code}]: {safe_msg}"),
+                );
                 (
                     "error",
                     IpcResponse::ok(req.request_id, json!({ "acknowledged": true })),
@@ -455,7 +643,10 @@ async fn handle_connection(
             .metrics
             .record_ipc(label, elapsed_ms, started.elapsed().as_secs_f64());
 
-        if write_frame(&mut stream, &resp).await.is_err() {
+        if write_frame_timeout(&mut stream, &resp, DEFAULT_IPC_TIMEOUT)
+            .await
+            .is_err()
+        {
             return false;
         }
         if exit_after {

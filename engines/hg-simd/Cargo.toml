@@ -2,6 +2,7 @@
 name = "hg-simd"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 license = "LGPL-3.0-or-later"
 description = "Portable SIMD capability dispatch and bit-packed voxel unpacker for HG Native Runtime (adapted from upstream LGPL-3.0-or-later source)"
 

@@ -2,16 +2,23 @@
 name = "hg-ipc"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "Versioned local IPC protocol over Windows Named Pipes (length-prefixed JSON) for HG Platform"
 
 [dependencies]
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle = "2.6"
 thiserror.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
+tempfile = "3"
 tokio = { workspace = true, features = ["full"] }

@@ -282,13 +282,13 @@ fn live_verify_minecraft_launches() {
         let tx_err = tx_line.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
-            for line in reader.lines().flatten() {
+            for line in reader.lines().map_while(Result::ok) {
                 let _ = tx_line.send(line);
             }
         });
         std::thread::spawn(move || {
             let reader = BufReader::new(stderr);
-            for line in reader.lines().flatten() {
+            for line in reader.lines().map_while(Result::ok) {
                 let _ = tx_err.send(format!("[STDERR] {line}"));
             }
         });
@@ -393,12 +393,12 @@ fn live_verify_neoforge_launch() {
     let (tx_line, rx_line) = std::sync::mpsc::channel::<String>();
     let tx_err = tx_line.clone();
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().flatten() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             let _ = tx_line.send(line);
         }
     });
     std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().flatten() {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             let _ = tx_err.send(format!("[STDERR] {line}"));
         }
     });
@@ -533,12 +533,12 @@ fn live_verify_offline_skin_in_game() {
         let (tx_line, rx_line) = std::sync::mpsc::channel::<String>();
         let tx_err = tx_line.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().flatten() {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 let _ = tx_line.send(line);
             }
         });
         std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().flatten() {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 let _ = tx_err.send(format!("[STDERR] {line}"));
             }
         });

@@ -2,6 +2,7 @@
 name = "hg-chunk-store"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 license = "LGPL-3.0-or-later"
 description = "Crash-safe opaque sector-store chunk VFS for HG Native Runtime (adapted from upstream LGPL-3.0-or-later source)"
 

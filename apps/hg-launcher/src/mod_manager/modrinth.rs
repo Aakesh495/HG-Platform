@@ -119,6 +119,7 @@ async fn get_json_with_retry(client: &Client, url: &str, query: &[(&str, &str)])
 }
 
 /// Ported directly from `legacy-electron/electron/core/modding.ts` (`searchModrinth`).
+#[allow(clippy::too_many_arguments)]
 pub async fn search_modrinth(
     client: &Client,
     query: &str,
@@ -143,6 +144,7 @@ pub async fn search_modrinth(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn search_modrinth_with_category(
     client: &Client,
     query: &str,

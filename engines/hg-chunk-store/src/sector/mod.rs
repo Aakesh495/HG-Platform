@@ -1025,4 +1025,3 @@ impl Drop for SectorStore {
         let _ = self.close();
     }
 }
-

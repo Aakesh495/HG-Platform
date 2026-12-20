@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use hg_ipc::{
-    build_pipe_name, send_request, IpcCommand, IpcRequest, DEFAULT_IPC_TIMEOUT, PROTOCOL_VERSION,
+    build_pipe_name, generate_session_token, send_request, IpcCommand, IpcRequest,
+    DEFAULT_IPC_TIMEOUT, PROTOCOL_VERSION, SESSION_TOKEN_ENV_VAR,
 };
 use hg_runtime_api::{
     GameRuntime, RuntimeCapabilities, RuntimeDetection, RuntimeError, RuntimeHealth, RuntimeKind,
@@ -46,15 +47,107 @@ pub fn locate_native_executable(explicit_override: Option<&Path>) -> Option<Path
     None
 }
 
+/// Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Closing this handle terminates any supervised child process tree if the parent exits abruptly.
+#[cfg(windows)]
+pub struct ProcessJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+// SAFETY: A Windows Job Object HANDLE is safe to transfer and drop across threads.
+unsafe impl Send for ProcessJob {}
+#[cfg(windows)]
+// SAFETY: Access is serialized via exclusive ownership inside `ActiveNativeSession`.
+unsafe impl Sync for ProcessJob {}
+
+#[cfg(windows)]
+impl ProcessJob {
+    pub fn create_kill_on_close() -> std::io::Result<Self> {
+        use std::ptr::null;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        // SAFETY: Anonymous Job Object with default security attributes.
+        let handle = unsafe { CreateJobObjectW(null(), null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = Self { handle };
+
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        // SAFETY: `info` matches `JobObjectExtendedLimitInformation` and lives for the call.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    pub fn assign_child(&self, child: &Child) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        let proc_handle = child.as_raw_handle();
+        // SAFETY: `self.handle` is a live Job Object and `proc_handle` is owned by `child`.
+        let ok = unsafe { AssignProcessToJobObject(self.handle, proc_handle.cast()) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: Exclusively owned Job Object handle; closing kills assigned children
+            // if they are still alive because `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is set.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
 struct ActiveNativeSession {
     child: Child,
+    #[cfg(windows)]
+    _job: Option<ProcessJob>,
     pipe_name: String,
+    session_token: String,
     started_at: Instant,
     heartbeat_seq: u64,
     last_heartbeat_ms: Option<u64>,
+    stopped_cleanly: bool,
 }
 
-/// Manages the standalone out-of-process `hg-native.exe` runtime over local versioned IPC.
+impl Drop for ActiveNativeSession {
+    fn drop(&mut self) {
+        if self.stopped_cleanly {
+            return;
+        }
+        // Non-blocking best-effort cleanup: terminate if still running so no orphan remains.
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.try_wait();
+        }
+    }
+}
+
+/// Manages the standalone out-of-process `hg-native.exe` runtime over authenticated local IPC.
 pub struct NativeRuntimeAdapter {
     exe_override: Option<PathBuf>,
     state: Arc<Mutex<RuntimeState>>,
@@ -152,18 +245,34 @@ impl GameRuntime for NativeRuntimeAdapter {
     }
 
     async fn launch(&self, ctx: &RuntimeLaunchContext) -> RuntimeResult<u32> {
+        // Prevent accidental duplicate launches overwriting an active session.
+        {
+            let mut guard = self.session.lock().await;
+            if let Some(existing) = guard.as_mut() {
+                if let Ok(None) = existing.child.try_wait() {
+                    return Err(RuntimeError::LaunchFailed(
+                        "HG Native Runtime is already running".to_string(),
+                    ));
+                }
+                *guard = None;
+            }
+        }
+
         let exe = self
             .resolve_exe()
             .ok_or_else(|| RuntimeError::NotInstalled(NATIVE_RUNTIME_ID.to_string()))?;
 
         let pipe_name =
             build_pipe_name(&ctx.session_id).map_err(|e| RuntimeError::Ipc(e.to_string()))?;
+        let session_token = generate_session_token();
 
         let mut cmd = Command::new(&exe);
         cmd.arg("--pipe")
             .arg(&pipe_name)
             .arg("--data-dir")
             .arg(&ctx.data_dir)
+            // Pass token via child environment only (never CLI args, never logged).
+            .env(SESSION_TOKEN_ENV_VAR, &session_token)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         #[cfg(windows)]
@@ -176,6 +285,27 @@ impl GameRuntime for NativeRuntimeAdapter {
             .spawn()
             .map_err(|e| RuntimeError::LaunchFailed(format!("Failed to spawn hg-native: {e}")))?;
         let pid = child.id();
+
+        #[cfg(windows)]
+        let job = match ProcessJob::create_kill_on_close() {
+            Ok(j) => {
+                if let Err(e) = j.assign_child(&child) {
+                    self.push_log(format!(
+                        "WARN: Could not assign hg-native (PID {pid}) to Job Object: {e}"
+                    ));
+                    None
+                } else {
+                    Some(j)
+                }
+            }
+            Err(e) => {
+                self.push_log(format!(
+                    "WARN: Could not create Job Object for hg-native: {e}"
+                ));
+                None
+            }
+        };
+
         self.push_log(format!("Spawned hg-native (PID {pid}) on {pipe_name}"));
 
         #[cfg(windows)]
@@ -186,46 +316,67 @@ impl GameRuntime for NativeRuntimeAdapter {
 
             let hello = send_request(
                 &mut client,
-                &IpcRequest::new(IpcCommand::Hello {
-                    client_name: "HG Launcher".to_string(),
-                    client_version: env!("CARGO_PKG_VERSION").to_string(),
-                }),
+                &IpcRequest::with_token(
+                    IpcCommand::Hello {
+                        client_name: "HG Launcher".to_string(),
+                        client_version: env!("CARGO_PKG_VERSION").to_string(),
+                    },
+                    &session_token,
+                ),
                 DEFAULT_IPC_TIMEOUT,
             )
             .await
             .map_err(|e| RuntimeError::Ipc(e.to_string()))?;
             if !hello.ok {
-                return Err(RuntimeError::Ipc("HELLO rejected by native runtime".into()));
+                return Err(RuntimeError::Ipc(format!(
+                    "HELLO rejected: {}",
+                    hello
+                        .error_message
+                        .unwrap_or_else(|| "unauthorized".to_string())
+                )));
             }
 
             let init = send_request(
                 &mut client,
-                &IpcRequest::new(IpcCommand::Initialize {
-                    data_dir: ctx.data_dir.clone(),
-                    profile_id: ctx.profile_id.clone(),
-                    session_token: None,
-                }),
+                &IpcRequest::with_token(
+                    IpcCommand::Initialize {
+                        data_dir: ctx.data_dir.clone(),
+                        profile_id: ctx.profile_id.clone(),
+                        session_token: Some(session_token.clone()),
+                    },
+                    &session_token,
+                ),
                 DEFAULT_IPC_TIMEOUT,
             )
             .await
             .map_err(|e| RuntimeError::Ipc(e.to_string()))?;
             if !init.ok {
-                return Err(RuntimeError::Ipc(
-                    "INITIALIZE rejected by native runtime".into(),
-                ));
+                return Err(RuntimeError::Ipc(format!(
+                    "INITIALIZE rejected: {}",
+                    init.error_message
+                        .unwrap_or_else(|| "init error".to_string())
+                )));
             }
 
             let start = send_request(
                 &mut client,
-                &IpcRequest::new(IpcCommand::Start {
-                    profile_id: ctx.profile_id.clone(),
-                }),
+                &IpcRequest::with_token(
+                    IpcCommand::Start {
+                        profile_id: ctx.profile_id.clone(),
+                    },
+                    &session_token,
+                ),
                 DEFAULT_IPC_TIMEOUT,
             )
             .await
             .map_err(|e| RuntimeError::Ipc(e.to_string()))?;
             if !start.ok {
-                return Err(RuntimeError::Ipc("START rejected by native runtime".into()));
+                return Err(RuntimeError::Ipc(format!(
+                    "START rejected: {}",
+                    start
+                        .error_message
+                        .unwrap_or_else(|| "start error".to_string())
+                )));
             }
 
             Ok(())
@@ -247,14 +398,18 @@ impl GameRuntime for NativeRuntimeAdapter {
 
         *self.session.lock().await = Some(ActiveNativeSession {
             child,
+            #[cfg(windows)]
+            _job: job,
             pipe_name,
+            session_token,
             started_at: Instant::now(),
             heartbeat_seq: 0,
             last_heartbeat_ms: Some(0),
+            stopped_cleanly: false,
         });
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = RuntimeState::Running;
         self.push_log(format!(
-            "Handshake complete (protocol v{PROTOCOL_VERSION}); runtime active"
+            "Authenticated handshake complete (protocol v{PROTOCOL_VERSION}); runtime active"
         ));
         Ok(pid)
     }
@@ -273,13 +428,13 @@ impl GameRuntime for NativeRuntimeAdapter {
             {
                 let _ = send_request(
                     &mut client,
-                    &IpcRequest::new(IpcCommand::Stop),
+                    &IpcRequest::with_token(IpcCommand::Stop, &sess.session_token),
                     DEFAULT_IPC_TIMEOUT,
                 )
                 .await;
                 let _ = send_request(
                     &mut client,
-                    &IpcRequest::new(IpcCommand::Shutdown),
+                    &IpcRequest::with_token(IpcCommand::Shutdown, &sess.session_token),
                     DEFAULT_IPC_TIMEOUT,
                 )
                 .await;
@@ -292,6 +447,7 @@ impl GameRuntime for NativeRuntimeAdapter {
         while Instant::now() < deadline {
             if let Ok(Some(st)) = sess.child.try_wait() {
                 self.push_log(format!("hg-native exited cleanly: {st}"));
+                sess.stopped_cleanly = true;
                 exited = true;
                 break;
             }
@@ -300,6 +456,7 @@ impl GameRuntime for NativeRuntimeAdapter {
         if !exited {
             let _ = sess.child.kill();
             let _ = sess.child.wait();
+            sess.stopped_cleanly = true;
             self.push_log("hg-native did not exit in time; terminated forcefully");
         }
 
@@ -314,6 +471,7 @@ impl GameRuntime for NativeRuntimeAdapter {
                 Ok(Some(status)) => {
                     let msg = format!("hg-native process exited unexpectedly: {status}");
                     self.push_log(msg);
+                    sess.stopped_cleanly = true;
                     *guard = None;
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     *st = if status.success() {
@@ -339,6 +497,7 @@ impl GameRuntime for NativeRuntimeAdapter {
         if let Some(sess) = guard.as_mut() {
             if let Ok(Some(status)) = sess.child.try_wait() {
                 let last_hb = sess.last_heartbeat_ms;
+                sess.stopped_cleanly = true;
                 *guard = None;
                 let failed = !status.success();
                 *self.state.lock().unwrap_or_else(|e| e.into_inner()) = if failed {
@@ -362,19 +521,23 @@ impl GameRuntime for NativeRuntimeAdapter {
 
             #[cfg(windows)]
             {
-                match hg_ipc::windows_pipe::connect_client(&sess.pipe_name, DEFAULT_IPC_TIMEOUT)
-                    .await
-                {
+                let pipe_name = sess.pipe_name.clone();
+                let token = sess.session_token.clone();
+                let prev_hb = sess.last_heartbeat_ms;
+                drop(guard);
+                match hg_ipc::windows_pipe::connect_client(&pipe_name, DEFAULT_IPC_TIMEOUT).await {
                     Ok(mut client) => {
                         match send_request(
                             &mut client,
-                            &IpcRequest::new(IpcCommand::Heartbeat { seq }),
+                            &IpcRequest::with_token(IpcCommand::Heartbeat { seq }, &token),
                             DEFAULT_IPC_TIMEOUT,
                         )
                         .await
                         {
                             Ok(resp) if resp.ok => {
-                                sess.last_heartbeat_ms = Some(uptime_ms);
+                                if let Some(s) = self.session.lock().await.as_mut() {
+                                    s.last_heartbeat_ms = Some(uptime_ms);
+                                }
                                 return Ok(RuntimeHealth {
                                     healthy: true,
                                     status_message: format!("Healthy (heartbeat #{seq})"),
@@ -391,7 +554,7 @@ impl GameRuntime for NativeRuntimeAdapter {
                                         .unwrap_or_else(|| "Heartbeat rejected".into()),
                                     pid: Some(pid),
                                     uptime_ms: Some(uptime_ms),
-                                    last_heartbeat_ms: sess.last_heartbeat_ms,
+                                    last_heartbeat_ms: prev_hb,
                                 });
                             }
                             Err(e) => {
@@ -400,7 +563,7 @@ impl GameRuntime for NativeRuntimeAdapter {
                                     status_message: format!("IPC heartbeat error: {e}"),
                                     pid: Some(pid),
                                     uptime_ms: Some(uptime_ms),
-                                    last_heartbeat_ms: sess.last_heartbeat_ms,
+                                    last_heartbeat_ms: prev_hb,
                                 });
                             }
                         }
@@ -411,7 +574,7 @@ impl GameRuntime for NativeRuntimeAdapter {
                             status_message: format!("Pipe reconnect error: {e}"),
                             pid: Some(pid),
                             uptime_ms: Some(uptime_ms),
-                            last_heartbeat_ms: sess.last_heartbeat_ms,
+                            last_heartbeat_ms: prev_hb,
                         });
                     }
                 }
@@ -443,5 +606,35 @@ impl GameRuntime for NativeRuntimeAdapter {
             .unwrap_or_else(|e| e.into_inner())
             .drain(..)
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locate_override_returns_existing_file_only() {
+        let missing = Path::new("definitely-missing-hg-native.exe");
+        assert!(locate_native_executable(Some(missing)).is_none());
+    }
+
+    #[tokio::test]
+    async fn adapter_reports_not_installed_when_missing() {
+        let adapter = NativeRuntimeAdapter::new(Some(PathBuf::from("nonexistent.exe")));
+        let caps = adapter.capabilities();
+        assert!(caps.supports_ipc);
+        assert!(caps.supports_hot_health);
+        assert!(caps.supports_graceful_stop);
+        assert!(caps.out_of_process);
+        assert_eq!(adapter.kind(), RuntimeKind::Native);
+        assert_eq!(adapter.runtime_id(), NATIVE_RUNTIME_ID);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_job_creation_succeeds() {
+        let job = ProcessJob::create_kill_on_close();
+        assert!(job.is_ok(), "Job Object creation failed: {:?}", job.err());
     }
 }

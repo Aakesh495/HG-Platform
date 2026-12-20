@@ -208,6 +208,7 @@ fn mirror_limb_region(src: &RgbaImage, dst: &mut RgbaImage, sx: u32, sy: u32, dx
     copy_flipped_x(src, dst, sx + 12, sy + 4, dx + 12, dy + 4, 4, 12);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_flipped_x(
     src: &RgbaImage,
     dst: &mut RgbaImage,

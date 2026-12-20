@@ -2,6 +2,7 @@
 name = "hg-platform-core"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "Shared platform identity, configuration, data directory layout, caching, and error primitives for HG Platform"

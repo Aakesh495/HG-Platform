@@ -89,12 +89,12 @@ fn verify_five_launches_and_world_playable() {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let tx2 = tx.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().flatten() {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 let _ = tx.send(line);
             }
         });
         std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().flatten() {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 let _ = tx2.send(format!("[ERR] {line}"));
             }
         });
@@ -210,7 +210,7 @@ fn verify_five_launches_and_world_playable() {
     let van_out = van_child.stdout.take().unwrap();
     let (vtx, vrx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
-        for line in BufReader::new(van_out).lines().flatten() {
+        for line in BufReader::new(van_out).lines().map_while(Result::ok) {
             let _ = vtx.send(line);
         }
     });
@@ -377,12 +377,12 @@ fn verify_five_launches_and_world_playable() {
         let (qtx, qrx) = std::sync::mpsc::channel::<String>();
         let qtx2 = qtx.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(qp_out).lines().flatten() {
+            for line in BufReader::new(qp_out).lines().map_while(Result::ok) {
                 let _ = qtx.send(line);
             }
         });
         std::thread::spawn(move || {
-            for line in BufReader::new(qp_err).lines().flatten() {
+            for line in BufReader::new(qp_err).lines().map_while(Result::ok) {
                 let _ = qtx2.send(format!("[ERR] {line}"));
             }
         });

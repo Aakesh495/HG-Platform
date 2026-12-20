@@ -2,6 +2,7 @@
 name = "hg-performance"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 license = "LGPL-3.0-or-later"
 description = "Atomic counters, tail-mean timing summaries, and slow-event ring for HG Native Runtime (adapted from upstream LGPL-3.0-or-later source without protobuf codegen)"
 

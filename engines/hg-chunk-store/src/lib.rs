@@ -21,8 +21,6 @@ use std::io;
 pub mod sector;
 pub mod vfs;
 
-
-
 /// The record kinds vanilla keeps per chunk, one region folder each. Stores that are not
 /// bound to region folders accept any kind; kinds from [`KIND_PART`] up are free for
 /// sub-chunk records (sections).

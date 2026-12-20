@@ -696,7 +696,7 @@ pub fn render_modrinth_store(ui: &mut Ui, state: &mut AppState, pal: &HgPalette)
 
                 if !state.modrinth_hits.is_empty() {
                     let page = state.mod_offset / PAGE_LIMIT + 1;
-                    let total_pages = (state.mod_total_hits.max(1) + PAGE_LIMIT - 1) / PAGE_LIMIT;
+                    let total_pages = state.mod_total_hits.max(1).div_ceil(PAGE_LIMIT);
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(

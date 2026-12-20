@@ -1,0 +1,17 @@
+[package]
+name = "hg-native-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+authors.workspace = true
+description = "MIT-licensed platform-side IPC client adapter and Windows Job Object supervisor for HG Native Runtime"
+
+[dependencies]
+async-trait = "0.1"
+hg-ipc = { path = "../../crates/hg-ipc" }
+hg-runtime-api = { path = "../../crates/hg-runtime-api" }
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

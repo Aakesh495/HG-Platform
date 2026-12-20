@@ -27,9 +27,7 @@ impl LauncherDatabase {
         let existed = db_path.exists();
 
         let conn = Connection::open(&db_path)?;
-        let user_ver: u32 = conn
-            .query_row("PRAGMA user_version;", [], |r| r.get(0))
-            .unwrap_or(0);
+        let user_ver: u32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
 
         if !existed || user_ver < CURRENT_DB_SCHEMA_VERSION {
             drop(conn);
@@ -56,9 +54,7 @@ impl LauncherDatabase {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
         )?;
-        let check: String = conn
-            .query_row("PRAGMA quick_check(1);", [], |r| r.get(0))
-            .unwrap_or_else(|_| "ok".to_string());
+        let check: String = conn.query_row("PRAGMA quick_check(1);", [], |r| r.get(0))?;
         if !check.eq_ignore_ascii_case("ok") {
             return Err(anyhow::anyhow!("SQLite quick_check failed: {check}"));
         }
@@ -126,7 +122,7 @@ impl LauncherDatabase {
             let acc_type_str: String = r.get(1)?;
             Ok(AccountProfile {
                 id: r.get(0)?,
-                account_type: AccountType::from_str(&acc_type_str),
+                account_type: AccountType::from_db_str(&acc_type_str),
                 username: r.get(2)?,
                 uuid: r.get(3)?,
                 is_active: r.get::<_, i64>(4)? != 0,
@@ -216,17 +212,17 @@ impl LauncherDatabase {
                 name: r.get(1)?,
                 version_id: r.get(2)?,
                 base_version: r.get(3)?,
-                loader_type: LoaderType::from_str(&loader_str),
+                loader_type: LoaderType::from_db_str(&loader_str),
                 loader_version: r.get(5)?,
                 game_dir: r.get(6)?,
                 java_path: r.get(7)?,
                 memory_mb: r.get::<_, i64>(8)? as u32,
-                gc_type: GcType::from_str(&gc_str),
-                jvm_preset: jvm_preset_opt.as_deref().map(JvmPresetId::from_str),
+                gc_type: GcType::from_db_str(&gc_str),
+                jvm_preset: jvm_preset_opt.as_deref().map(JvmPresetId::from_db_str),
                 jvm_args: r.get(11)?,
                 resolution_width: r.get::<_, i64>(12)? as u32,
                 resolution_height: r.get::<_, i64>(13)? as u32,
-                performance_mode: PerformanceMode::from_str(&perf_str),
+                performance_mode: PerformanceMode::from_db_str(&perf_str),
                 icon: r.get(15)?,
                 last_played_at: r.get(16)?,
                 created_at: r.get(17)?,
@@ -348,7 +344,7 @@ impl LauncherDatabase {
                 label: r.get(1)?,
                 installation_id: r.get(2)?,
                 mc_version: r.get(3)?,
-                performance_mode: PerformanceMode::from_str(&perf_str),
+                performance_mode: PerformanceMode::from_db_str(&perf_str),
                 world_name: r.get(5)?,
                 render_distance: r.get::<_, i64>(6)? as u32,
                 simulation_distance: r.get::<_, i64>(7)? as u32,
@@ -430,7 +426,7 @@ impl LauncherDatabase {
                     stage_label: r.get(2)?,
                     installation_id: r.get(3)?,
                     mc_version: r.get(4)?,
-                    loader_type: LoaderType::from_str(&loader_str),
+                    loader_type: LoaderType::from_db_str(&loader_str),
                     world_name: r.get(6)?,
                     measurement_kind: r.get(7)?,
                     payload_json: r.get(8)?,
@@ -452,7 +448,7 @@ impl LauncherDatabase {
                     stage_label: r.get(2)?,
                     installation_id: r.get(3)?,
                     mc_version: r.get(4)?,
-                    loader_type: LoaderType::from_str(&loader_str),
+                    loader_type: LoaderType::from_db_str(&loader_str),
                     world_name: r.get(6)?,
                     measurement_kind: r.get(7)?,
                     payload_json: r.get(8)?,

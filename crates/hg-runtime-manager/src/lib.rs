@@ -4,8 +4,7 @@ use hg_runtime_api::{
     RuntimeState,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
 struct ManagedEntry {
@@ -17,8 +16,18 @@ struct ManagedEntry {
     logs: MemoryLogStore,
 }
 
+#[derive(Clone)]
+struct EntryMeta {
+    runtime: Arc<dyn GameRuntime>,
+    state: RuntimeState,
+    last_error: Option<String>,
+    executable_path: Option<String>,
+    detected_version: String,
+}
+
 /// Central supervisor coordinating multiple independent HG Platform runtimes.
-/// Failures in one runtime never propagate to or crash other registered runtimes.
+/// Uses a synchronous `std::sync::RwLock` strictly for short in-memory metadata snapshots;
+/// lock guards are **never** held across `.await` boundaries or IPC I/O.
 #[derive(Clone)]
 pub struct RuntimeManager {
     entries: Arc<RwLock<HashMap<String, ManagedEntry>>>,
@@ -48,7 +57,7 @@ impl RuntimeManager {
             "INFO",
             &format!("Registered runtime '{name}' ({id}) v{ver}"),
         );
-        let mut guard = self.entries.write().await;
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         guard.insert(
             id,
             ManagedEntry {
@@ -63,13 +72,13 @@ impl RuntimeManager {
     }
 
     pub async fn list_ids(&self) -> Vec<String> {
-        let guard = self.entries.read().await;
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
         let mut ids: Vec<String> = guard.keys().cloned().collect();
         ids.sort();
         ids
     }
 
-    /// Runs detection across all registered runtimes independently.
+    /// Runs detection across all registered runtimes independently without holding locks during I/O.
     pub async fn discover_all(&self) -> Vec<RuntimeSnapshot> {
         let ids = self.list_ids().await;
         for id in &ids {
@@ -79,43 +88,54 @@ impl RuntimeManager {
     }
 
     pub async fn detect_one(&self, runtime_id: &str) -> RuntimeResult<RuntimeSnapshot> {
-        let runtime = self.get_runtime(runtime_id).await?;
+        let runtime = self.get_runtime(runtime_id)?;
         let det = runtime.detect().await;
-        let mut guard = self.entries.write().await;
-        let entry = guard
-            .get_mut(runtime_id)
-            .ok_or_else(|| RuntimeError::NotFound(runtime_id.to_string()))?;
+        let current_inner = runtime.status().await;
 
-        match det {
-            Ok(info) => {
-                entry.detected_version = info.version.clone();
-                entry.executable_path = info.executable_path.clone();
-                let current_inner = entry.runtime.status().await;
-                if matches!(
-                    current_inner,
-                    RuntimeState::Running | RuntimeState::Starting
-                ) {
-                    entry.state = current_inner;
-                } else {
-                    entry.state = if info.installed {
-                        RuntimeState::Installed
+        let meta = {
+            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            let entry = guard
+                .get_mut(runtime_id)
+                .ok_or_else(|| RuntimeError::NotFound(runtime_id.to_string()))?;
+
+            match det {
+                Ok(info) => {
+                    entry.detected_version = info.version.clone();
+                    entry.executable_path = info.executable_path.clone();
+                    if matches!(
+                        current_inner,
+                        RuntimeState::Running | RuntimeState::Starting
+                    ) {
+                        entry.state = current_inner;
                     } else {
-                        RuntimeState::NotInstalled
-                    };
+                        entry.state = if info.installed {
+                            RuntimeState::Installed
+                        } else {
+                            RuntimeState::NotInstalled
+                        };
+                    }
+                    entry.logs.push(
+                        "INFO",
+                        &format!("Detect: {} ({})", info.detail, info.version),
+                    );
+                    entry.last_error = None;
                 }
-                entry.logs.push(
-                    "INFO",
-                    &format!("Detect: {} ({})", info.detail, info.version),
-                );
-                entry.last_error = None;
+                Err(e) => {
+                    entry.state = RuntimeState::Failed;
+                    entry.last_error = Some(e.to_string());
+                    entry.logs.push("ERROR", &format!("Detection failed: {e}"));
+                }
             }
-            Err(e) => {
-                entry.state = RuntimeState::Failed;
-                entry.last_error = Some(e.to_string());
-                entry.logs.push("ERROR", &format!("Detection failed: {e}"));
+            EntryMeta {
+                runtime: entry.runtime.clone(),
+                state: entry.state,
+                last_error: entry.last_error.clone(),
+                executable_path: entry.executable_path.clone(),
+                detected_version: entry.detected_version.clone(),
             }
-        }
-        Ok(self.build_snapshot(entry).await)
+        };
+
+        Ok(Self::build_snapshot(meta).await)
     }
 
     pub async fn launch(
@@ -124,9 +144,8 @@ impl RuntimeManager {
         data_dir: &str,
         profile_id: Option<String>,
     ) -> RuntimeResult<u32> {
-        let runtime = self.get_runtime(runtime_id).await?;
-        {
-            let mut guard = self.entries.write().await;
+        let runtime = {
+            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
             let entry = guard
                 .get_mut(runtime_id)
                 .ok_or_else(|| RuntimeError::NotFound(runtime_id.to_string()))?;
@@ -138,7 +157,8 @@ impl RuntimeManager {
             entry.state.transition_to(RuntimeState::Starting)?;
             entry.last_error = None;
             entry.logs.push("INFO", "Launching runtime process...");
-        }
+            entry.runtime.clone()
+        };
 
         let ctx = RuntimeLaunchContext {
             data_dir: data_dir.to_string(),
@@ -146,11 +166,16 @@ impl RuntimeManager {
             session_id: Uuid::new_v4().simple().to_string(),
         };
 
-        match runtime.launch(&ctx).await {
+        let launch_res = runtime.launch(&ctx).await;
+        let drained = runtime.drain_logs().await;
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        match launch_res {
             Ok(pid) => {
-                let mut guard = self.entries.write().await;
                 if let Some(entry) = guard.get_mut(runtime_id) {
                     let _ = entry.state.transition_to(RuntimeState::Running);
+                    for line in drained {
+                        entry.logs.push("INFO", &line);
+                    }
                     entry
                         .logs
                         .push("INFO", &format!("Runtime started (PID {pid})"));
@@ -158,10 +183,12 @@ impl RuntimeManager {
                 Ok(pid)
             }
             Err(e) => {
-                let mut guard = self.entries.write().await;
                 if let Some(entry) = guard.get_mut(runtime_id) {
                     entry.state = RuntimeState::Failed;
                     entry.last_error = Some(e.to_string());
+                    for line in drained {
+                        entry.logs.push("INFO", &line);
+                    }
                     entry.logs.push("ERROR", &format!("Launch failed: {e}"));
                 }
                 Err(e)
@@ -170,20 +197,24 @@ impl RuntimeManager {
     }
 
     pub async fn stop(&self, runtime_id: &str) -> RuntimeResult<()> {
-        let runtime = self.get_runtime(runtime_id).await?;
-        {
-            let mut guard = self.entries.write().await;
-            if let Some(entry) = guard.get_mut(runtime_id) {
-                let _ = entry.state.transition_to(RuntimeState::Stopping);
-                entry.logs.push("INFO", "Stopping runtime...");
-            }
-        }
-        match runtime.shutdown().await {
+        let runtime = {
+            let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+            let entry = guard
+                .get_mut(runtime_id)
+                .ok_or_else(|| RuntimeError::NotFound(runtime_id.to_string()))?;
+            let _ = entry.state.transition_to(RuntimeState::Stopping);
+            entry.logs.push("INFO", "Stopping runtime...");
+            entry.runtime.clone()
+        };
+
+        let stop_res = runtime.shutdown().await;
+        let drained = runtime.drain_logs().await;
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        match stop_res {
             Ok(()) => {
-                let mut guard = self.entries.write().await;
                 if let Some(entry) = guard.get_mut(runtime_id) {
                     let _ = entry.state.transition_to(RuntimeState::Stopped);
-                    for line in runtime.drain_logs().await {
+                    for line in drained {
                         entry.logs.push("INFO", &line);
                     }
                     entry.logs.push("INFO", "Runtime stopped cleanly.");
@@ -191,10 +222,12 @@ impl RuntimeManager {
                 Ok(())
             }
             Err(e) => {
-                let mut guard = self.entries.write().await;
                 if let Some(entry) = guard.get_mut(runtime_id) {
                     entry.state = RuntimeState::Failed;
                     entry.last_error = Some(e.to_string());
+                    for line in drained {
+                        entry.logs.push("INFO", &line);
+                    }
                     entry.logs.push("ERROR", &format!("Shutdown failed: {e}"));
                 }
                 Err(e)
@@ -203,14 +236,16 @@ impl RuntimeManager {
     }
 
     pub async fn health(&self, runtime_id: &str) -> RuntimeResult<RuntimeHealth> {
-        let runtime = self.get_runtime(runtime_id).await?;
+        let runtime = self.get_runtime(runtime_id)?;
         let health = runtime.health().await;
-        let mut guard = self.entries.write().await;
+        let drained = runtime.drain_logs().await;
+        let st = runtime.status().await;
+
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get_mut(runtime_id) {
-            for line in runtime.drain_logs().await {
+            for line in drained {
                 entry.logs.push("INFO", &line);
             }
-            let st = runtime.status().await;
             if st == RuntimeState::Failed && entry.state != RuntimeState::Failed {
                 entry.state = RuntimeState::Failed;
                 if let Ok(ref h) = health {
@@ -225,33 +260,46 @@ impl RuntimeManager {
     }
 
     pub async fn snapshots(&self) -> Vec<RuntimeSnapshot> {
-        let guard = self.entries.read().await;
-        let mut out = Vec::with_capacity(guard.len());
-        for entry in guard.values() {
-            out.push(self.build_snapshot(entry).await);
+        let metas: Vec<EntryMeta> = {
+            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .map(|entry| EntryMeta {
+                    runtime: entry.runtime.clone(),
+                    state: entry.state,
+                    last_error: entry.last_error.clone(),
+                    executable_path: entry.executable_path.clone(),
+                    detected_version: entry.detected_version.clone(),
+                })
+                .collect()
+        };
+
+        let mut out = Vec::with_capacity(metas.len());
+        for meta in metas {
+            out.push(Self::build_snapshot(meta).await);
         }
         out.sort_by(|a, b| a.runtime_id.cmp(&b.runtime_id));
         out
     }
 
     pub async fn logs_for(&self, runtime_id: &str) -> Vec<hg_logging::LogEntry> {
-        let guard = self.entries.read().await;
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
         guard
             .get(runtime_id)
             .map(|e| e.logs.list())
             .unwrap_or_default()
     }
 
-    async fn get_runtime(&self, runtime_id: &str) -> RuntimeResult<Arc<dyn GameRuntime>> {
-        let guard = self.entries.read().await;
+    fn get_runtime(&self, runtime_id: &str) -> RuntimeResult<Arc<dyn GameRuntime>> {
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
         guard
             .get(runtime_id)
             .map(|e| e.runtime.clone())
             .ok_or_else(|| RuntimeError::NotFound(runtime_id.to_string()))
     }
 
-    async fn build_snapshot(&self, entry: &ManagedEntry) -> RuntimeSnapshot {
-        let health = entry
+    async fn build_snapshot(meta: EntryMeta) -> RuntimeSnapshot {
+        let health = meta
             .runtime
             .health()
             .await
@@ -262,22 +310,22 @@ impl RuntimeManager {
                 uptime_ms: None,
                 last_heartbeat_ms: None,
             });
-        let live_state = entry.runtime.status().await;
+        let live_state = meta.runtime.status().await;
         let state = if matches!(live_state, RuntimeState::Failed | RuntimeState::Running) {
             live_state
         } else {
-            entry.state
+            meta.state
         };
         RuntimeSnapshot {
-            runtime_id: entry.runtime.runtime_id().to_string(),
-            runtime_name: entry.runtime.runtime_name().to_string(),
-            runtime_version: entry.detected_version.clone(),
-            kind: entry.runtime.kind(),
+            runtime_id: meta.runtime.runtime_id().to_string(),
+            runtime_name: meta.runtime.runtime_name().to_string(),
+            runtime_version: meta.detected_version,
+            kind: meta.runtime.kind(),
             state,
-            capabilities: entry.runtime.capabilities(),
+            capabilities: meta.runtime.capabilities(),
             health,
-            last_error: entry.last_error.clone(),
-            executable_path: entry.executable_path.clone(),
+            last_error: meta.last_error,
+            executable_path: meta.executable_path,
         }
     }
 }
@@ -375,7 +423,6 @@ mod tests {
         let err = mgr.launch("bad", "data", None).await;
         assert!(err.is_err());
 
-        // Good runtime must remain healthy and running despite bad runtime failing.
         let h_good = mgr.health("good").await.expect("good health");
         assert!(h_good.healthy);
         assert_eq!(h_good.pid, Some(4242));

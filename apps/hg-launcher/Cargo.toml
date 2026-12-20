@@ -2,6 +2,7 @@
 name = "hg-launcher"
 version = "1.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "HG Launcher — Native Rust desktop shell and runtime manager for HG Platform"
@@ -26,7 +27,7 @@ hg-ipc = { path = "../../crates/hg-ipc" }
 hg-runtime-api = { path = "../../crates/hg-runtime-api" }
 hg-runtime-manager = { path = "../../crates/hg-runtime-manager" }
 hg-runtime-java = { path = "../../runtimes/hg-runtime-java" }
-hg-runtime-native = { path = "../../runtimes/hg-runtime-native" }
+hg-native-client = { path = "../../runtimes/hg-native-client" }
 
 # Native GUI
 eframe.workspace = true
@@ -84,3 +85,6 @@ winreg.workspace = true
 
 [build-dependencies]
 winres = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

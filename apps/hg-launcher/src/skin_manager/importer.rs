@@ -257,6 +257,7 @@ fn convert_64x32_to_64x64(src: &RgbaImage) -> RgbaImage {
     dst
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_rect(
     src: &RgbaImage,
     dst: &mut RgbaImage,
@@ -280,6 +281,7 @@ fn copy_rect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn import_skin_from_bytes(
     db: &LauncherDatabase,
     data_dir: &Path,
@@ -391,7 +393,7 @@ pub async fn import_skin_from_url_or_username(
         let png_bytes = client.get(parsed.as_str()).send().await?.bytes().await?;
         let name = parsed
             .path_segments()
-            .and_then(|s| s.last())
+            .and_then(|mut s| s.next_back())
             .unwrap_or("Imported Skin")
             .trim_end_matches(".png");
         import_skin_from_bytes(

@@ -89,16 +89,12 @@ pub async fn search_online_skins(
                                                 } else {
                                                     "classic"
                                                 };
-                                                let png =
-                                                    client.get(tex_url).send().await.ok().and_then(
-                                                        |r| {
-                                                            if r.status().is_success() {
-                                                                Some(r)
-                                                            } else {
-                                                                None
-                                                            }
-                                                        },
-                                                    );
+                                                let png = client
+                                                    .get(tex_url)
+                                                    .send()
+                                                    .await
+                                                    .ok()
+                                                    .filter(|r| r.status().is_success());
                                                 let png_bytes = match png {
                                                     Some(r) => {
                                                         r.bytes().await.ok().map(|b| b.to_vec())

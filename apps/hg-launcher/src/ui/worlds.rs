@@ -88,7 +88,7 @@ pub fn render_worlds(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                                 .clicked()
                             {
                                 if let Some(dest) = rfd::FileDialog::new()
-                                    .set_file_name(&format!("{}-backup.zip", w.folder_name))
+                                    .set_file_name(format!("{}-backup.zip", w.folder_name))
                                     .add_filter("ZIP Archive", &["zip"])
                                     .save_file()
                                 {

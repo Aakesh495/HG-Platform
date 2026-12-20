@@ -248,7 +248,7 @@ pub fn render_skins(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                         .clicked()
                     {
                         if let Some(dest) = rfd::FileDialog::new()
-                            .set_file_name(&format!("{}.png", active.name))
+                            .set_file_name(format!("{}.png", active.name))
                             .add_filter("PNG Skin", &["png"])
                             .save_file()
                         {

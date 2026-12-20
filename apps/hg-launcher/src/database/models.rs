@@ -14,7 +14,7 @@ impl AccountType {
             AccountType::Offline => "offline",
         }
     }
-    pub fn from_str(s: &str) -> Self {
+    pub fn from_db_str(s: &str) -> Self {
         if s.eq_ignore_ascii_case("microsoft") {
             AccountType::Microsoft
         } else {
@@ -43,7 +43,7 @@ impl PerformanceMode {
             PerformanceMode::Custom => "custom",
         }
     }
-    pub fn from_str(s: &str) -> Self {
+    pub fn from_db_str(s: &str) -> Self {
         match s {
             "max_fps" => PerformanceMode::MaxFps,
             "visual_quality" => PerformanceMode::VisualQuality,
@@ -80,7 +80,7 @@ impl GcType {
             GcType::ParallelGC => "ParallelGC",
         }
     }
-    pub fn from_str(s: &str) -> Self {
+    pub fn from_db_str(s: &str) -> Self {
         match s {
             "ZGC" => GcType::ZGC,
             "Shenandoah" => GcType::Shenandoah,
@@ -108,7 +108,7 @@ impl JvmPresetId {
             JvmPresetId::Custom => "custom",
         }
     }
-    pub fn from_str(s: &str) -> Self {
+    pub fn from_db_str(s: &str) -> Self {
         match s {
             "aikar" => JvmPresetId::Aikar,
             "zgc_gen" => JvmPresetId::ZgcGen,
@@ -138,7 +138,7 @@ impl LoaderType {
             LoaderType::Neoforge => "neoforge",
         }
     }
-    pub fn from_str(s: &str) -> Self {
+    pub fn from_db_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "fabric" => LoaderType::Fabric,
             "quilt" => LoaderType::Quilt,
@@ -161,20 +161,15 @@ impl LoaderType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemePreset {
+    #[default]
     ElectricNavy,
     EmeraldObsidian,
     CyanHorizon,
     AmethystNight,
     CrimsonForge,
-}
-
-impl Default for ThemePreset {
-    fn default() -> Self {
-        ThemePreset::ElectricNavy
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -38,9 +38,14 @@ pub struct LiveTelemetrySample {
 
 /// Persistent telemetry sampler that reuses a single `sysinfo::System` handle across polls,
 /// avoiding the CPU and allocation spike of calling `System::new_all()` repeatedly.
+/// Full process-list refreshes are throttled to at most once every 10 seconds unless forced.
 pub struct TelemetrySampler {
     sys: System,
+    last_process_refresh: Option<std::time::Instant>,
+    cached_heavy: Vec<HeavyProcessInfo>,
 }
+
+const PROCESS_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Default for TelemetrySampler {
     fn default() -> Self {
@@ -55,15 +60,27 @@ impl TelemetrySampler {
                 .with_cpu(CpuRefreshKind::everything())
                 .with_memory(MemoryRefreshKind::everything()),
         );
-        Self { sys }
+        Self {
+            sys,
+            last_process_refresh: None,
+            cached_heavy: Vec::new(),
+        }
     }
 
     pub fn sample(&mut self, include_processes: bool) -> LiveTelemetrySample {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         let heavy_processes = if include_processes {
-            self.sys.refresh_processes(ProcessesToUpdate::All, true);
-            collect_heavy_processes(&self.sys)
+            let stale = self
+                .last_process_refresh
+                .map(|t| t.elapsed() >= PROCESS_REFRESH_INTERVAL)
+                .unwrap_or(true);
+            if stale {
+                self.sys.refresh_processes(ProcessesToUpdate::All, true);
+                self.cached_heavy = collect_heavy_processes(&self.sys);
+                self.last_process_refresh = Some(std::time::Instant::now());
+            }
+            self.cached_heavy.clone()
         } else {
             Vec::new()
         };
@@ -368,4 +385,39 @@ fn detect_storage_type_cim() -> String {
 #[cfg(not(windows))]
 fn detect_storage_type_cim() -> String {
     "SSD".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_gpu_distinguishes_integrated_and_discrete() {
+        assert_eq!(
+            classify_gpu("AMD Radeon(TM) Graphics"),
+            ("AMD".to_string(), true)
+        );
+        assert_eq!(
+            classify_gpu("NVIDIA GeForce RTX 4060"),
+            ("NVIDIA".to_string(), false)
+        );
+        assert_eq!(
+            classify_gpu("Intel(R) UHD Graphics 620"),
+            ("Intel".to_string(), true)
+        );
+        assert_eq!(
+            classify_gpu("Intel(R) Arc A750 Graphics"),
+            ("Intel".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn telemetry_sampler_reuses_cached_process_snapshot() {
+        let mut sampler = TelemetrySampler::new();
+        let s1 = sampler.sample(true);
+        assert!(s1.ram_total_mb > 0);
+        let t_first = sampler.last_process_refresh.expect("refresh timestamp set");
+        let _s2 = sampler.sample(true);
+        assert_eq!(sampler.last_process_refresh, Some(t_first));
+    }
 }

@@ -57,7 +57,7 @@ fn main() -> eframe::Result<()> {
             let _ = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
                 .set_title("HG-Launcher Startup Error")
-                .set_description(&format!(
+                .set_description(format!(
                     "HG-Launcher could not initialize its local database:\n\n{e}\n\nYour existing profiles and Minecraft instances have not been deleted."
                 ))
                 .show();
