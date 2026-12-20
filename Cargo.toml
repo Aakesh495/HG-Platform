@@ -12,6 +12,9 @@ members = [
     "crates/hg-runtime-manager",
     "runtimes/hg-runtime-java",
     "runtimes/hg-runtime-native",
+    "engines/hg-simd",
+    "engines/hg-chunk-store",
+    "engines/hg-performance",
 ]
 
 [workspace.package]

@@ -1,25 +1,27 @@
 # HG Platform — Phase 1 Dependency Graph
 
 ```text
-apps/hg-launcher
- ├── hg-platform-core
- ├── hg-security
- ├── hg-logging ──────────► hg-security
- ├── hg-network ──────────► hg-security
- ├── hg-hardware
- ├── hg-ipc
- ├── hg-runtime-api
- ├── hg-runtime-manager ──► hg-logging, hg-runtime-api
- ├── hg-runtime-java ─────► hg-logging, hg-runtime-api
- └── hg-runtime-native ───► hg-ipc, hg-logging, hg-platform-core, hg-runtime-api
+apps/hg-launcher (HG-Launcher-Rust.exe — MIT)
+ ├── hg-platform-core (MIT)
+ ├── hg-security (MIT)
+ ├── hg-logging (MIT) ──────────► hg-security
+ ├── hg-network (MIT) ──────────► hg-security
+ ├── hg-hardware (MIT)
+ ├── hg-ipc (MIT)
+ ├── hg-runtime-api (MIT)
+ ├── hg-runtime-manager (MIT) ──► hg-logging, hg-runtime-api
+ ├── hg-runtime-java (MIT) ─────► hg-runtime-api
+ └── hg-runtime-native (lib) ───► hg-ipc, hg-logging, hg-platform-core, hg-runtime-api
+                                  (does NOT link engines/hg-* into hg-launcher!)
 
-Standalone binary: runtimes/hg-runtime-native (bin: hg-native)
- └── hg-ipc, hg-logging, hg-platform-core, hg-runtime-api
+Standalone binary: runtimes/hg-runtime-native (bin: hg-native.exe — LGPL-3.0-or-later)
+ ├── hg-ipc
+ ├── hg-logging
+ ├── hg-platform-core
+ ├── hg-runtime-api
+ ├── hg-simd (LGPL-3.0-or-later, 0 external deps)
+ ├── hg-chunk-store (LGPL-3.0-or-later, 1 dep: xxhash-rust)
+ └── hg-performance (LGPL-3.0-or-later, 1 dep: serde)
 ```
 
-## Acyclicity & Isolation Guarantees
-
-- **Zero circular dependencies** across all 11 workspace crates.
-- **`hg-native.exe`** does **not** depend on `egui`, `eframe`, `rusqlite`, `reqwest`, or `hg-runtime-java`.
-- **`hg-runtime-api`** is a pure contract crate with minimal dependencies (`async-trait`, `serde`, `serde_json`, `thiserror`).
-- **`hg-security`** owns all Windows DPAPI `unsafe` blocks (`6` lines total, each documented with `// SAFETY:`).
+> **Note:** In `runtimes/hg-runtime-native/Cargo.toml`, `engines/hg-*` are used exclusively by the `hg-native.exe` runtime process. A future Cargo feature or split (`hg-native-client` vs `hg-native-bin`) can keep `apps/hg-launcher`'s dependency lock completely free of `LGPL-3.0-or-later` crates at compile time as well as link time.

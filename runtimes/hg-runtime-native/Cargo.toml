@@ -21,6 +21,9 @@ hg-ipc = { path = "../../crates/hg-ipc" }
 hg-logging = { path = "../../crates/hg-logging" }
 hg-platform-core = { path = "../../crates/hg-platform-core" }
 hg-runtime-api = { path = "../../crates/hg-runtime-api" }
+hg-simd = { path = "../../engines/hg-simd" }
+hg-chunk-store = { path = "../../engines/hg-chunk-store" }
+hg-performance = { path = "../../engines/hg-performance" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

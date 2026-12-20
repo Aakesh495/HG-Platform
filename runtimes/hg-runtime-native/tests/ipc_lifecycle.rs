@@ -37,7 +37,10 @@ async fn native_executable_full_ipc_lifecycle() {
     .await
     .expect("hello");
     assert!(hello.ok);
-    assert_eq!(hello.payload.unwrap()["runtimeId"], "hg-native");
+    let hello_payload = hello.payload.unwrap();
+    assert_eq!(hello_payload["runtimeId"], "hg-native");
+    assert!(hello_payload["simd"]["activeIsa"].is_string());
+    assert!(hello_payload["simd"]["f32Lanes"].as_u64().unwrap() >= 1);
 
     // Calling START before INITIALIZE must fail cleanly
     let early_start = send_request(
@@ -102,7 +105,12 @@ async fn native_executable_full_ipc_lifecycle() {
     .await
     .expect("status");
     assert!(st.ok);
-    assert_eq!(st.payload.unwrap()["state"], "Running");
+    let st_payload = st.payload.unwrap();
+    assert_eq!(st_payload["state"], "Running");
+    assert_eq!(st_payload["chunkStore"]["ready"], true);
+    assert!(st_payload["chunkStore"]["records"].as_u64().unwrap() >= 1);
+    assert!(st_payload["telemetry"]["counters"].is_array());
+    assert!(st_payload["telemetry"]["timings"]["count"].as_u64().unwrap() >= 1);
 
     let stop = send_request(
         &mut client,

@@ -1,33 +1,35 @@
 # HG Platform — License Inventory (Phase 1)
 
-## Workspace License
+## Workspace License Matrix
 
-- All 11 Phase 1 workspace crates: **`MIT`** (`Copyright (c) 2026 HATTODI`).
+| Layer | Crates | License |
+|---|---|---|
+| **HG Launcher & Platform** | `apps/hg-launcher`, `crates/hg-*`, `runtimes/hg-runtime-java` | **`MIT`** (`LICENSES/MIT.txt`) |
+| **HG Engine Foundations** | `engines/hg-simd`, `engines/hg-chunk-store`, `engines/hg-performance` | **`LGPL-3.0-or-later`** (`LICENSES/LGPL-3.0.txt`, `LICENSES/GPL-3.0.txt`) |
+| **HG Native Runtime Binary** | `runtimes/hg-runtime-native` (`hg-native.exe`) | **`LGPL-3.0-or-later`** (links `engines/hg-*`) |
 
 ## Key Direct Third-Party Crates (`Cargo.toml`)
 
-| Crate | Purpose | License Class | Status |
+| Crate | Used By | License Class | Status |
 |---|---|---|---|
-| `eframe` / `egui` / `egui_extras` | Desktop launcher GUI | `MIT OR Apache-2.0` | Approved |
-| `tokio` | Async runtime & Windows Named Pipes | `MIT` | Approved |
-| `async-trait` | Async trait support | `MIT OR Apache-2.0` | Approved |
-| `rayon` | Parallel compute | `MIT OR Apache-2.0` | Approved |
-| `reqwest` | HTTP client (`rustls-tls`) | `MIT OR Apache-2.0` | Approved |
-| `serde` / `serde_json` | Serialization | `MIT OR Apache-2.0` | Approved |
-| `rusqlite` (`bundled`) | Embedded SQLite database | `MIT` (SQLite: Public Domain) | Approved |
-| `sysinfo` | CPU/RAM/process telemetry | `MIT` | Approved |
-| `tracing` / `tracing-subscriber` | Structured diagnostics | `MIT` | Approved |
-| `anyhow` / `thiserror` | Error handling | `MIT OR Apache-2.0` | Approved |
-| `image` / `zip` / `flate2` | Imaging & compression | `MIT` / `Apache-2.0` | Approved |
-| `aes-gcm` / `sha1` / `sha2` / `md-5` / `hex` / `base64` / `rand` | Cryptography & hashing | `MIT OR Apache-2.0` | Approved |
-| `windows-sys` / `winreg` | Win32 APIs (DPAPI, Registry) | `MIT OR Apache-2.0` / `MIT` | Approved |
-| `rfd` / `open` / `walkdir` / `regex` / `uuid` / `chrono` / `url` / `dirs` | Utilities & dialogs | `MIT` / `Apache-2.0` / `Unlicense` | Approved |
+| `eframe` / `egui` / `egui_extras` | `hg-launcher` | `MIT OR Apache-2.0` | Approved |
+| `tokio` | Platform + `hg-ipc` + runtimes | `MIT` | Approved |
+| `async-trait` | `hg-runtime-*` | `MIT OR Apache-2.0` | Approved |
+| `xxhash-rust` (`xxh3`) | `hg-chunk-store` | `BSL-1.0` | Approved |
+| `reqwest` (`rustls-tls`) | `hg-network`, `hg-launcher` | `MIT OR Apache-2.0` | Approved |
+| `serde` / `serde_json` | Workspace | `MIT OR Apache-2.0` | Approved |
+| `rusqlite` (`bundled`) | `hg-launcher` | `MIT` (SQLite: Public Domain) | Approved |
+| `sysinfo` | `hg-hardware` | `MIT` | Approved |
+| `tracing` / `tracing-subscriber` | `hg-logging` | `MIT` | Approved |
+| `anyhow` / `thiserror` | Workspace | `MIT OR Apache-2.0` | Approved |
+| `image` / `zip` / `flate2` | `hg-security`, `hg-launcher` | `MIT` / `Apache-2.0` | Approved |
+| `aes-gcm` / `sha1` / `sha2` / `md-5` / `hex` / `base64` / `rand` | `hg-security`, `hg-launcher` | `MIT OR Apache-2.0` | Approved |
+| `windows-sys` / `winreg` | `hg-security`, `hg-hardware`, `hg-launcher` | `MIT OR Apache-2.0` / `MIT` | Approved |
 
-## Unapproved / Deferred Components (Not Included in Phase 1)
+## Unapproved / Deferred Components
 
-| Component | License | Reason Not Included in Phase 1 |
+| Component | License | Status |
 |---|---|---|
-| Upstream `LGPL-3.0-or-later` voxel engine crates | `LGPL-3.0-or-later` | Deferred to Phase 2+ isolated native runtime workspace |
-| `dxcompiler.dll` (Microsoft DXC) | Microsoft Software License Terms + LLVM/NCSA | Distributor indemnification terms — requires legal review before bundling |
-| `kemar.mhr` HRTF dataset | `LGPL-2.0-or-later` + citation | Deferred until Audio Engine phase & legal review |
-| Historical removed GPL/derived ports | `GPL-2.0` / `LGPL-3.0` | **Permanently excluded** |
+| `dxcompiler.dll` (Microsoft DXC) | Microsoft Software License Terms + LLVM/NCSA | Deferred — requires legal review |
+| `kemar.mhr` HRTF dataset | `LGPL-2.0-or-later` + citation | Deferred to Audio Engine phase |
+| Historical removed GPL/derived ports | `GPL-2.0` / `LGPL-3.0` | Permanently excluded |

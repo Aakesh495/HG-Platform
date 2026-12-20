@@ -1852,6 +1852,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
+name = "hg-chunk-store"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "hg-hardware"
 version = "0.1.0"
 dependencies = [
@@ -1947,6 +1956,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hg-performance"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "hg-platform-core"
 version = "0.1.0"
 dependencies = [
@@ -1994,10 +2010,13 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "hg-chunk-store",
  "hg-ipc",
  "hg-logging",
+ "hg-performance",
  "hg-platform-core",
  "hg-runtime-api",
+ "hg-simd",
  "serde",
  "serde_json",
  "tempfile",
@@ -2023,6 +2042,10 @@ dependencies = [
  "windows-sys 0.59.0",
  "zip",
 ]
+
+[[package]]
+name = "hg-simd"
+version = "0.1.0"
 
 [[package]]
 name = "hmac"
@@ -5850,6 +5873,12 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "xz2"
