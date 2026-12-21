@@ -779,19 +779,19 @@ pub mod windows_pipe {
 
     /// Connects to a local HG Named Pipe with retry until `timeout` expires.
     pub async fn connect_client(pipe_name: &str, timeout: Duration) -> IpcResult<NamedPipeClient> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
         loop {
             match ClientOptions::new().open(pipe_name) {
                 Ok(client) => return Ok(client),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if tokio::time::Instant::now() >= deadline {
+                    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                         return Err(IpcError::Timeout(timeout));
                     }
                     tokio::time::sleep(Duration::from_millis(40)).await;
                 }
                 Err(e) if e.raw_os_error() == Some(231) => {
                     // ERROR_PIPE_BUSY
-                    if tokio::time::Instant::now() >= deadline {
+                    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                         return Err(IpcError::Timeout(timeout));
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;

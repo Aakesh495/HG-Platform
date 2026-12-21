@@ -1,3 +1,7 @@
+pub mod recovery;
+
+pub use recovery::{ExitClassification, RestartDecision, RestartPolicy, RestartTracker};
+
 use hg_logging::MemoryLogStore;
 use hg_runtime_api::{
     GameRuntime, RuntimeError, RuntimeHealth, RuntimeLaunchContext, RuntimeResult, RuntimeSnapshot,
@@ -14,6 +18,7 @@ struct ManagedEntry {
     executable_path: Option<String>,
     detected_version: String,
     logs: MemoryLogStore,
+    recovery: RestartTracker,
 }
 
 #[derive(Clone)]
@@ -67,6 +72,7 @@ impl RuntimeManager {
                 executable_path: None,
                 detected_version: ver,
                 logs,
+                recovery: RestartTracker::new(RestartPolicy::default()),
             },
         );
     }
@@ -179,6 +185,7 @@ impl RuntimeManager {
                     entry
                         .logs
                         .push("INFO", &format!("Runtime started (PID {pid})"));
+                    entry.recovery.mark_started(std::time::Instant::now());
                 }
                 Ok(pid)
             }
@@ -203,6 +210,7 @@ impl RuntimeManager {
                 .get_mut(runtime_id)
                 .ok_or_else(|| RuntimeError::NotFound(runtime_id.to_string()))?;
             let _ = entry.state.transition_to(RuntimeState::Stopping);
+            entry.recovery.mark_user_shutdown();
             entry.logs.push("INFO", "Stopping runtime...");
             entry.runtime.clone()
         };
@@ -288,6 +296,38 @@ impl RuntimeManager {
             .get(runtime_id)
             .map(|e| e.logs.list())
             .unwrap_or_default()
+    }
+
+    /// Evaluates the bounded restart policy when a managed runtime exits unexpectedly.
+    pub async fn classify_exit(
+        &self,
+        runtime_id: &str,
+        classification: ExitClassification,
+    ) -> RuntimeResult<RestartDecision> {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .get_mut(runtime_id)
+            .ok_or_else(|| RuntimeError::NotFound(runtime_id.to_string()))?;
+        let decision = entry
+            .recovery
+            .on_exit(classification, std::time::Instant::now());
+        match decision {
+            RestartDecision::RestartAfter { attempt, delay } => {
+                entry.logs.push(
+                    "WARN",
+                    &format!(
+                        "Runtime exit ({classification:?}) eligible for restart attempt #{attempt} after {delay:?}"
+                    ),
+                );
+            }
+            RestartDecision::DoNotRestart { reason } => {
+                entry.logs.push(
+                    "INFO",
+                    &format!("Runtime exit ({classification:?}) will not auto-restart: {reason}"),
+                );
+            }
+        }
+        Ok(decision)
     }
 
     fn get_runtime(&self, runtime_id: &str) -> RuntimeResult<Arc<dyn GameRuntime>> {
