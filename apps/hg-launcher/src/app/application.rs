@@ -185,7 +185,14 @@ impl eframe::App for HgLauncherApp {
                     self.state.active_tab = NavTab::Downloads;
                 } else if i.key_pressed(egui::Key::Num8) {
                     self.state.active_tab = NavTab::Settings;
+                } else if i.key_pressed(egui::Key::Num9) {
+                    self.state.active_tab = NavTab::Runtimes;
                 }
+            }
+            if i.key_pressed(egui::Key::Escape) {
+                self.state.confirm_action = None;
+                self.state.show_notifications = false;
+                self.state.show_account_menu = false;
             }
         });
 

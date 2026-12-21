@@ -72,7 +72,9 @@ impl NavTab {
     pub fn subtitle(&self) -> &'static str {
         match self {
             NavTab::Home => "Overview, quick launch, and live system telemetry",
-            NavTab::Installations => "Manage profiles, saved worlds, and multiplayer servers",
+            NavTab::Installations => {
+                "Manage Minecraft profiles, saved worlds, multiplayer servers, and Windows games"
+            }
             NavTab::Versions => "Browse Mojang releases and configure mod loaders",
             NavTab::Skins => "Interactive 3D character preview, uploads, and online search",
             NavTab::ModrinthStore => "Search and install Modrinth & CurseForge mods and modpacks",

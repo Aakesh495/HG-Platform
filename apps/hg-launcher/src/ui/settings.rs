@@ -470,11 +470,17 @@ fn render_cat_about(ui: &mut Ui, _state: &mut AppState, pal: &HgPalette) {
             paint_hg_hex_logo(ui.painter(), logo_rect, pal);
             ui.add_space(10.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new("HG-Launcher — Rust Edition").size(20.0).strong().color(pal.text));
-                ui.label(RichText::new("Version 1.1.0 • Crafted by HATTODI").size(13.0).color(pal.accent_secondary));
+                ui.label(RichText::new("HG Platform — Desktop Launcher").size(20.0).strong().color(pal.text));
+                ui.label(RichText::new(format!("Version {} • Crafted by HATTODI", env!("CARGO_PKG_VERSION"))).size(13.0).color(pal.accent_secondary));
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("100% Native Rust Minecraft: Java Edition Launcher powered by eframe/egui, Tokio, SQLite WAL, and Windows DPAPI.")
+                    RichText::new("Native Rust Windows gaming platform & launcher powered by eframe/egui, Tokio, SQLite WAL, Windows DPAPI, and an isolated native runtime.")
+                        .small()
+                        .color(pal.muted),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Shortcuts: Ctrl+1..9 switch views • Esc closes popups/confirm dialogs. Note: OS screen-reader (accesskit) support is temporarily deferred on eframe 0.29 pending upstream upgrade.")
                         .small()
                         .color(pal.muted),
                 );

@@ -24,7 +24,7 @@ pub fn render_profiles(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
         page_header(
             ui,
             "Game Library",
-            "Manage Minecraft profiles, saved worlds, and multiplayer servers",
+            "Manage Minecraft profiles, saved worlds, multiplayer servers, and Windows games",
             pal,
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
