@@ -446,6 +446,70 @@ pub fn extract_zip_safely(
     Ok(extracted)
 }
 
+/// Safely extracts a zip archive into a sibling staging directory and swaps it into `target_dir`.
+///
+/// If `target_dir` already exists, it is temporarily renamed to a `.hg-restore-prev` sibling
+/// so that any extraction or swap failure leaves the original directory intact (rollback on error).
+pub fn extract_zip_to_staged_and_swap(
+    zip_path: &Path,
+    target_dir: &Path,
+    opts: SafeExtractOptions,
+) -> Result<usize> {
+    let parent = target_dir
+        .parent()
+        .ok_or_else(|| anyhow!("Target directory has no parent: {}", target_dir.display()))?;
+    let name = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            anyhow!(
+                "Target directory has invalid name: {}",
+                target_dir.display()
+            )
+        })?;
+    fs::create_dir_all(parent)?;
+
+    let stage_dir = parent.join(format!(".{name}.hg-stage"));
+    let prev_dir = parent.join(format!(".{name}.hg-prev"));
+    if stage_dir.exists() {
+        let _ = fs::remove_dir_all(&stage_dir);
+    }
+
+    let extracted = match extract_zip_safely(zip_path, &stage_dir, opts) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(e);
+        }
+    };
+
+    if prev_dir.exists() {
+        fs::remove_dir_all(&prev_dir)?;
+    }
+
+    let had_existing = target_dir.exists();
+    if had_existing {
+        if let Err(e) = fs::rename(target_dir, &prev_dir) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(e).context("Failed to preserve existing directory before swap");
+        }
+    }
+
+    if let Err(e) = fs::rename(&stage_dir, target_dir) {
+        if had_existing {
+            let _ = fs::rename(&prev_dir, target_dir);
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(e).context("Failed to swap staged restore directory into place");
+    }
+
+    if had_existing {
+        let _ = fs::remove_dir_all(&prev_dir);
+    }
+
+    Ok(extracted)
+}
+
 pub fn is_trusted_modrinth_url(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url) else {
         return false;
@@ -548,5 +612,67 @@ mod tests {
         assert!(SecretProtector::is_encrypted_blob(&enc));
         let dec = p.decrypt(&enc).expect("decrypt");
         assert_eq!(dec, "hg-secret-test");
+    }
+
+    #[test]
+    fn staged_swap_replaces_existing_and_preserves_on_corrupt_zip() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("world");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("level.dat"), b"old-data").unwrap();
+
+        // Corrupt zip must fail without touching the existing directory.
+        let bad_zip = dir.path().join("bad.zip");
+        fs::write(&bad_zip, b"not-a-zip").unwrap();
+        assert!(
+            extract_zip_to_staged_and_swap(&bad_zip, &target, SafeExtractOptions::default())
+                .is_err()
+        );
+        assert_eq!(fs::read(target.join("level.dat")).unwrap(), b"old-data");
+
+        // Valid zip swaps cleanly.
+        let good_zip = dir.path().join("good.zip");
+        {
+            let f = File::create(&good_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("level.dat", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"new-data").unwrap();
+            zw.finish().unwrap();
+        }
+        let n = extract_zip_to_staged_and_swap(&good_zip, &target, SafeExtractOptions::default())
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(fs::read(target.join("level.dat")).unwrap(), b"new-data");
+    }
+
+    #[test]
+    fn staged_swap_rejects_zip_slip_and_keeps_original() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("instance");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"safe").unwrap();
+
+        let slip_zip = dir.path().join("slip.zip");
+        {
+            let f = File::create(&slip_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("../escape.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(
+            extract_zip_to_staged_and_swap(&slip_zip, &target, SafeExtractOptions::default())
+                .is_err()
+        );
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"safe");
+        assert!(!dir.path().join("escape.txt").exists());
     }
 }

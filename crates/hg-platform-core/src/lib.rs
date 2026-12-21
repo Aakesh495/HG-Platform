@@ -167,6 +167,123 @@ impl PlatformConfig {
     }
 }
 
+/// Origin of a metric shown in diagnostics or performance dashboards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricKind {
+    /// Directly read from a verified OS, runtime, or hardware counter.
+    Measured,
+    /// Derived or approximated from indirect signals.
+    Estimated,
+    /// Sensor or counter is unavailable on this hardware/OS/configuration.
+    Unsupported,
+}
+
+impl MetricKind {
+    /// Uppercase badge label used in UI surfaces.
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::Measured => "MEASURED",
+            Self::Estimated => "ESTIMATED",
+            Self::Unsupported => "UNSUPPORTED",
+        }
+    }
+}
+
+/// Discovery source of a game entry inside the unified Windows game library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameSource {
+    /// Manually added by the user.
+    Custom,
+    /// Discovered via read-only Steam library manifest parsing.
+    Steam,
+    /// Discovered via user-selected folder scan.
+    LocalFolder,
+}
+
+impl GameSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Custom => "custom",
+            Self::Steam => "steam",
+            Self::LocalFolder => "local_folder",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "steam" => Self::Steam,
+            "local_folder" => Self::LocalFolder,
+            _ => Self::Custom,
+        }
+    }
+}
+
+/// Availability status of a registered game entry on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameEntryStatus {
+    /// Executable path exists and is readable.
+    Ready,
+    /// Executable or install folder was moved or removed.
+    Missing,
+}
+
+impl GameEntryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Missing => "missing",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "missing" => Self::Missing,
+            _ => Self::Ready,
+        }
+    }
+}
+
+/// Shared metadata DTO for a non-Minecraft Windows game tracked in the unified library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameEntryDto {
+    pub id: String,
+    pub title: String,
+    pub source: GameSource,
+    pub install_dir: String,
+    pub exe_path: String,
+    pub launch_args: String,
+    pub working_dir: Option<String>,
+    pub icon_path: Option<String>,
+    pub last_played_at: Option<i64>,
+    pub playtime_secs: u64,
+    pub status: GameEntryStatus,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// State of a fail-closed release manifest update check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UpdateCheckState {
+    Idle,
+    Checking,
+    UpToDate {
+        checked_version: String,
+    },
+    UpdateAvailable {
+        version: String,
+        channel: String,
+        release_notes_url: Option<String>,
+    },
+    Error {
+        reason: String,
+    },
+}
+
 /// Platform lifecycle states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlatformState {
@@ -253,5 +370,35 @@ mod tests {
         assert_eq!(cache.get("k"), Some(42));
         std::thread::sleep(Duration::from_millis(35));
         assert_eq!(cache.get("k"), None);
+    }
+
+    #[test]
+    fn shared_phase4_dtos_roundtrip_json() {
+        assert_eq!(MetricKind::Measured.badge_label(), "MEASURED");
+        assert_eq!(MetricKind::Unsupported.badge_label(), "UNSUPPORTED");
+        assert_eq!(GameSource::from_db_str("steam"), GameSource::Steam);
+        assert_eq!(
+            GameEntryStatus::from_db_str("missing"),
+            GameEntryStatus::Missing
+        );
+
+        let entry = GameEntryDto {
+            id: "g-1".to_owned(),
+            title: "Example Game".to_owned(),
+            source: GameSource::Custom,
+            install_dir: "C:\\Games\\Example".to_owned(),
+            exe_path: "C:\\Games\\Example\\game.exe".to_owned(),
+            launch_args: String::new(),
+            working_dir: None,
+            icon_path: None,
+            last_played_at: None,
+            playtime_secs: 0,
+            status: GameEntryStatus::Ready,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let raw = serde_json::to_string(&entry).expect("serialize");
+        let parsed: GameEntryDto = serde_json::from_str(&raw).expect("deserialize");
+        assert_eq!(parsed, entry);
     }
 }

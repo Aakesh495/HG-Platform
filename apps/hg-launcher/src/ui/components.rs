@@ -625,3 +625,50 @@ pub fn status_pill(ui: &mut Ui, label: &str, color: Color32, pal: &HgPalette) {
     );
     let _ = pal;
 }
+
+/// Renders a consistent `MEASURED`, `ESTIMATED`, or `UNSUPPORTED` badge.
+pub fn metric_badge(ui: &mut Ui, kind: hg_platform_core::MetricKind, pal: &HgPalette) {
+    let color = match kind {
+        hg_platform_core::MetricKind::Measured => pal.success,
+        hg_platform_core::MetricKind::Estimated => pal.warning,
+        hg_platform_core::MetricKind::Unsupported => pal.muted,
+    };
+    status_pill(ui, kind.badge_label(), color, pal);
+}
+
+/// Renders a compact loading card with an animated spinner.
+pub fn loading_state_card(ui: &mut Ui, label: &str, pal: &HgPalette) {
+    card_frame(pal).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.add_space(6.0);
+            ui.label(RichText::new(label).size(13.0).color(pal.muted));
+        });
+    });
+}
+
+/// Renders a dismiss-free error banner with an optional retry action button.
+/// Returns `true` when the retry button is clicked.
+pub fn error_banner(
+    ui: &mut Ui,
+    message: &str,
+    retry_label: Option<&str>,
+    pal: &HgPalette,
+) -> bool {
+    let mut retried = false;
+    card_frame(pal).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            status_pill(ui, "ERROR", pal.danger, pal);
+            ui.add_space(6.0);
+            ui.label(RichText::new(message).size(12.5).color(pal.text));
+            if let Some(lbl) = retry_label {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if secondary_button(ui, lbl, Vec2::new(96.0, 26.0), pal).clicked() {
+                        retried = true;
+                    }
+                });
+            }
+        });
+    });
+    retried
+}
