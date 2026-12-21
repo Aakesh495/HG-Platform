@@ -1,5 +1,8 @@
 use anyhow::{anyhow, Result};
-use hg_security::{verify_file_hash, HashAlgorithm};
+use hg_security::{
+    verify_file_hash, verify_signed_manifest, HashAlgorithm, ReleaseManifest, TrustedKeyRing,
+    VerificationPolicy, MAX_MANIFEST_ENVELOPE_BYTES,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -163,6 +166,60 @@ pub async fn download_file_verified(
     Ok(())
 }
 
+/// Fetches a signed release manifest envelope strictly over HTTPS with a `1 MiB` streaming cap,
+/// then verifies it fail-closed via [`hg_security::verify_signed_manifest`].
+///
+/// This helper **never** downloads or executes binaries automatically.
+pub async fn fetch_and_verify_release_manifest(
+    client: &Client,
+    raw_url: &str,
+    key_ring: &TrustedKeyRing,
+    policy: &VerificationPolicy,
+) -> Result<ReleaseManifest> {
+    let parsed = reqwest::Url::parse(raw_url)
+        .map_err(|e| anyhow!("Invalid manifest URL '{raw_url}': {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err(anyhow!(
+            "Manifest fetch rejected: only https:// URLs are permitted"
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow!(
+            "Manifest fetch rejected: userinfo in URL is not permitted"
+        ));
+    }
+
+    let mut resp = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|e| anyhow!("Failed to fetch release manifest: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("Manifest endpoint returned HTTP {}", resp.status()));
+    }
+
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_MANIFEST_ENVELOPE_BYTES {
+            return Err(anyhow!(
+                "Manifest envelope exceeds {MAX_MANIFEST_ENVELOPE_BYTES} byte limit"
+            ));
+        }
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > MAX_MANIFEST_ENVELOPE_BYTES {
+            return Err(anyhow!(
+                "Manifest envelope exceeded {MAX_MANIFEST_ENVELOPE_BYTES} byte limit during download"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    verify_signed_manifest(&buf, key_ring, policy)
+        .map_err(|e| anyhow!("Manifest verification failed (fail-closed): {e}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn make_progress(
     task_id: &str,
@@ -217,5 +274,32 @@ mod tests {
     fn http_client_builds_with_timeouts() {
         let client = build_http_client();
         assert!(client.is_ok());
+    }
+
+    #[tokio::test]
+    async fn manifest_fetch_rejects_non_https_and_userinfo_urls() {
+        let client = build_http_client().expect("client");
+        let ring = TrustedKeyRing::new();
+        let policy = VerificationPolicy::at(1_760_000_000);
+
+        let err_http = fetch_and_verify_release_manifest(
+            &client,
+            "http://example.com/manifest.json",
+            &ring,
+            &policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_http.to_string().contains("https://"));
+
+        let err_auth = fetch_and_verify_release_manifest(
+            &client,
+            "https://user:pass@example.com/manifest.json",
+            &ring,
+            &policy,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_auth.to_string().contains("userinfo"));
     }
 }

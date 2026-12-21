@@ -484,6 +484,15 @@ fn render_cat_about(ui: &mut Ui, _state: &mut AppState, pal: &HgPalette) {
                         .small()
                         .color(pal.muted),
                 );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    status_pill(ui, "ED25519 + SHA-256", pal.success, pal);
+                    ui.label(
+                        RichText::new("Updates: fail-closed verifier ready; live update feed awaits production signing key provisioning (no auto-execution).")
+                            .small()
+                            .color(pal.muted),
+                    );
+                });
             });
         });
     });
