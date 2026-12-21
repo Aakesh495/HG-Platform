@@ -8,6 +8,7 @@ authors.workspace = true
 description = "Core engine foundation (configuration, errors, lifecycle state machine) for HG Platform"
 
 [dependencies]
+hg-performance = { path = "../hg-performance" }
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

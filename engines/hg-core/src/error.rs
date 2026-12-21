@@ -169,6 +169,29 @@ pub enum EngineError {
         /// Rust type name of the conflicting event.
         type_name: &'static str,
     },
+    /// Worker pool task queue is full and rejected a submission.
+    #[error("worker pool queue is full (capacity {capacity})")]
+    WorkerQueueFull {
+        /// Configured bounded queue capacity.
+        capacity: usize,
+    },
+    /// Worker pool is shutting down and no longer accepts new tasks.
+    #[error("worker pool is shutting down")]
+    PoolShuttingDown,
+    /// Invalid worker pool configuration.
+    #[error("invalid worker pool configuration: {message}")]
+    InvalidWorkerConfig {
+        /// Description of the invalid configuration setting.
+        message: String,
+    },
+    /// Failed to spawn a worker OS thread.
+    #[error("failed to spawn worker thread '{name}': {message}")]
+    WorkerSpawnFailed {
+        /// Thread name that failed to spawn.
+        name: String,
+        /// OS error message.
+        message: String,
+    },
     /// General engine failure with a diagnostic message.
     #[error("engine failure: {message}")]
     Failed {

@@ -10,6 +10,7 @@
 //! - [`subsystem`] — Deterministic [`SubsystemRegistry`] with dependency validation and reverse teardown.
 //! - [`engine_loop`] — Allocation-free fixed-timestep [`FixedTimestepClock`] and [`EngineLoop`].
 //! - [`events`] — Typed, bounded, pull-based publish/subscribe [`EventBus`].
+//! - [`worker_pool`] — Bounded CPU [`WorkerPool`] with cancellation and panic isolation.
 //!
 //! ## Licensing Boundary
 //! This crate is licensed under `LGPL-3.0-or-later`. MIT-licensed launcher crates
@@ -24,6 +25,7 @@ pub mod error;
 pub mod events;
 pub mod lifecycle;
 pub mod subsystem;
+pub mod worker_pool;
 
 pub use config::{
     EngineConfig, DEFAULT_ENGINE_NAME, DEFAULT_LIFECYCLE_HISTORY_CAPACITY, MAX_ENGINE_NAME_LEN,
@@ -43,4 +45,9 @@ pub use events::{
 pub use lifecycle::{EngineLifecycle, EngineState, LifecycleEvent};
 pub use subsystem::{
     Subsystem, SubsystemContext, SubsystemDescriptor, SubsystemId, SubsystemRegistry,
+};
+pub use worker_pool::{
+    CancelToken, ShutdownMode, TaskHandle, TaskOutcome, TaskPriority, WorkerPool, WorkerPoolConfig,
+    WorkerPoolStats, DEFAULT_MAX_WORKERS, DEFAULT_QUEUE_CAPACITY, DEFAULT_RESERVED_THREADS,
+    DEFAULT_THREAD_NAME_PREFIX, MAX_ALLOWED_WORKERS, MAX_QUEUE_CAPACITY,
 };
