@@ -1,0 +1,16 @@
+[package]
+name = "hg-core"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+authors.workspace = true
+description = "Core engine foundation (configuration, errors, lifecycle state machine) for HG Platform"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

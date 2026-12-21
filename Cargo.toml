@@ -16,6 +16,7 @@ members = [
     "engines/hg-simd",
     "engines/hg-chunk-store",
     "engines/hg-performance",
+    "engines/hg-core",
 ]
 
 [workspace.package]
