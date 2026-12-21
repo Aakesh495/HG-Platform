@@ -31,6 +31,10 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+[[licenses.exceptions]]
+allow = ["OFL-1.1", "LicenseRef-UFL-1.0"]
+crate = "epaint_default_fonts"
+
 [[licenses.clarify]]
 name = "ring"
 expression = "MIT AND ISC AND OpenSSL"
@@ -39,6 +43,12 @@ license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"
+
+[graph]
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-pc-windows-gnu",
+]
 
 [sources]
 unknown-registry = "deny"

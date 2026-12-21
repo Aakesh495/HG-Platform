@@ -125,16 +125,14 @@ pub fn scan_mod_jar_security(jar_path: &Path) -> Result<ModSecurityScanResult> {
 
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
-        let name = entry.name().to_ascii_lowercase();
+        let entry_name = entry.name()?.into_owned();
+        let name = entry_name.to_ascii_lowercase();
         if name.ends_with(".exe")
             || name.ends_with(".bat")
             || name.ends_with(".ps1")
             || name.ends_with(".vbs")
         {
-            warnings.push(format!(
-                "Embedded script/executable found: {}",
-                entry.name()
-            ));
+            warnings.push(format!("Embedded script/executable found: {entry_name}"));
         }
         if name.ends_with(".class") || name.ends_with(".json") {
             let mut buf = Vec::new();
@@ -143,10 +141,7 @@ pub fn scan_mod_jar_security(jar_path: &Path) -> Result<ModSecurityScanResult> {
                 if text.contains("discord.com/api/webhooks")
                     || text.contains("discordapp.com/api/webhooks")
                 {
-                    warnings.push(format!(
-                        "Discord webhook URL detected inside {}",
-                        entry.name()
-                    ));
+                    warnings.push(format!("Discord webhook URL detected inside {entry_name}"));
                 }
             }
         }
@@ -220,7 +215,7 @@ pub async fn import_mrpack(
         if entry.is_dir() || entry.is_symlink() {
             continue;
         }
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         if let Some(rel) = name.strip_prefix("overrides/") {
             if rel.is_empty() {
                 continue;

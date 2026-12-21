@@ -19,7 +19,7 @@ pub fn extract_native_jar(jar_path: &Path, natives_dir: &Path) -> Result<()> {
         if entry.is_dir() || entry.is_symlink() {
             continue;
         }
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         if name.starts_with("META-INF/") {
             continue;
         }

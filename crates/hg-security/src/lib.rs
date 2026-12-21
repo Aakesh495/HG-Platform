@@ -394,15 +394,16 @@ pub fn extract_zip_safely(
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
+        let entry_name = entry
+            .name()
+            .map(|n| n.into_owned())
+            .map_err(|e| anyhow!("Invalid archive entry name: {e}"))?;
         if entry.is_symlink() {
-            return Err(anyhow!(
-                "Symlink entry rejected in archive: {}",
-                entry.name()
-            ));
+            return Err(anyhow!("Symlink entry rejected in archive: {entry_name}"));
         }
         let enclosed = entry
             .enclosed_name()
-            .ok_or_else(|| anyhow!("Zip-slip path traversal rejected: {}", entry.name()))?;
+            .ok_or_else(|| anyhow!("Zip-slip path traversal rejected: {entry_name}"))?;
         let target = dest_dir.join(enclosed);
 
         if entry.is_dir() {
