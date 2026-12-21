@@ -12,6 +12,7 @@
 //! - [`events`] — Typed, bounded, pull-based publish/subscribe [`EventBus`].
 //! - [`worker_pool`] — Bounded CPU [`WorkerPool`] with cancellation and panic isolation.
 //! - [`resources`] — Generational [`ResourceStore`] with ref-tracking and validation hooks.
+//! - [`memory`] — Atomic per-subsystem logical [`MemoryBudgetManager`] and RAII tokens.
 //!
 //! ## Licensing Boundary
 //! This crate is licensed under `LGPL-3.0-or-later`. MIT-licensed launcher crates
@@ -25,6 +26,7 @@ pub mod engine_loop;
 pub mod error;
 pub mod events;
 pub mod lifecycle;
+pub mod memory;
 pub mod resources;
 pub mod subsystem;
 pub mod worker_pool;
@@ -45,6 +47,11 @@ pub use events::{
     SubscriptionId, DEFAULT_EVENT_CHANNEL_CAPACITY,
 };
 pub use lifecycle::{EngineLifecycle, EngineState, LifecycleEvent};
+pub use memory::{
+    BudgetConfig, BudgetEvent, BudgetEventKind, MemoryBudgetManager, MemoryBudgetReport,
+    OwnedBudgetToken, SubsystemBudgetLimit, SubsystemBudgetReport, DEFAULT_GLOBAL_HARD_LIMIT_BYTES,
+    DEFAULT_GLOBAL_SOFT_RATIO,
+};
 pub use resources::{
     NoopBudget, ResourceBudget, ResourceId, ResourceMeta, ResourceState, ResourceStore,
     ResourceStoreStats, ResourceValidator,

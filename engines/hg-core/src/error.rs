@@ -238,6 +238,32 @@ pub enum EngineError {
         /// Diagnostic description.
         message: String,
     },
+    /// Invalid memory budget configuration.
+    #[error("invalid memory budget configuration: {message}")]
+    InvalidBudgetConfig {
+        /// Description of the invalid setting.
+        message: String,
+    },
+    /// Memory budget operation referenced an unregistered subsystem.
+    #[error("unknown memory budget subsystem '{subsystem}'")]
+    UnknownBudgetSubsystem {
+        /// Unregistered subsystem identifier.
+        subsystem: SubsystemId,
+    },
+    /// Memory reservation would exceed a subsystem or global hard limit.
+    #[error(
+        "memory budget exceeded for '{subsystem}' (requested {requested_bytes} bytes, used {used_bytes}, limit {limit_bytes})"
+    )]
+    MemoryBudgetExceeded {
+        /// Subsystem whose reservation failed.
+        subsystem: SubsystemId,
+        /// Bytes requested.
+        requested_bytes: u64,
+        /// Current usage before the failed request.
+        used_bytes: u64,
+        /// Hard limit that would have been exceeded.
+        limit_bytes: u64,
+    },
     /// General engine failure with a diagnostic message.
     #[error("engine failure: {message}")]
     Failed {
