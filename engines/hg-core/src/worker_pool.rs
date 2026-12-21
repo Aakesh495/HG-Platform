@@ -447,9 +447,9 @@ impl SharedPool {
             };
 
             if task.token.is_cancelled() {
-                (task.on_cancel)();
-                self.counters.cancelled.fetch_add(1, Ordering::Relaxed);
+                self.counters.cancelled.fetch_add(1, Ordering::Release);
                 self.metrics.cancelled.add(1);
+                (task.on_cancel)();
                 continue;
             }
 
@@ -634,22 +634,22 @@ impl WorkerPool {
             run: Box::new(
                 move |tok| match catch_unwind(AssertUnwindSafe(|| task(tok))) {
                     Ok(value) => {
-                        run_slot.resolve(TaskOutcome::Completed(value));
                         shared_for_task
                             .counters
                             .completed
-                            .fetch_add(1, Ordering::Relaxed);
+                            .fetch_add(1, Ordering::Release);
                         shared_for_task.metrics.completed.add(1);
+                        run_slot.resolve(TaskOutcome::Completed(value));
                     }
                     Err(payload) => {
                         let msg = format_panic_payload(payload.as_ref()).to_owned();
                         tracing::error!(error = %msg, "worker pool task panicked (isolated)");
-                        run_slot.resolve(TaskOutcome::Panicked(msg));
                         shared_for_task
                             .counters
                             .panicked
-                            .fetch_add(1, Ordering::Relaxed);
+                            .fetch_add(1, Ordering::Release);
                         shared_for_task.metrics.panicked.add(1);
+                        run_slot.resolve(TaskOutcome::Panicked(msg));
                     }
                 },
             ),
@@ -720,12 +720,12 @@ impl WorkerPool {
 
         for task in pending_to_cancel {
             task.token.cancel();
-            (task.on_cancel)();
             self.shared
                 .counters
                 .cancelled
-                .fetch_add(1, Ordering::Relaxed);
+                .fetch_add(1, Ordering::Release);
             self.shared.metrics.cancelled.add(1);
+            (task.on_cancel)();
         }
 
         for handle in self.workers.drain(..) {
