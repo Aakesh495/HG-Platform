@@ -42,7 +42,8 @@ pub use config::{
 pub use diagnostics::{
     DiagnosticInputs, DiagnosticSeverity, DiagnosticSnapshot, EngineDiagnostics, EngineHealth,
     ErrorRecord, RollingTiming, SubsystemTimingSnapshot, DEFAULT_ERROR_RING_CAPACITY,
-    DEFAULT_SLOW_THRESHOLD_MS, DEFAULT_SNAPSHOT_SLOW_LIMIT,
+    DEFAULT_SLOW_THRESHOLD_MS, DEFAULT_SNAPSHOT_SLOW_LIMIT, DEFAULT_TIMING_ROTATION_SAMPLES,
+    MAX_SUBSYSTEM_TIMING_ENTRIES,
 };
 pub use engine::{Engine, EngineBuilder};
 pub use engine_loop::{

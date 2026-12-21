@@ -313,3 +313,59 @@ fn headless_soak_10k_ticks_with_three_subsystems() {
     assert_eq!(snap.health, EngineHealth::Healthy);
     engine.shutdown().unwrap();
 }
+
+#[test]
+fn dynamic_budget_subsystem_gauge_and_per_subsystem_timings_appear_in_snapshot() {
+    let log = EventLog::default();
+    let mut engine = Engine::builder(EngineConfig::default())
+        .unwrap()
+        .with_loop_config(LoopConfig {
+            fixed_tick_hz: 100,
+            ..LoopConfig::default()
+        })
+        .with_worker_pool_config(WorkerPoolConfig {
+            worker_count: Some(1),
+            ..WorkerPoolConfig::default()
+        })
+        .register_subsystem(CoreSimSubsystem::new(log.clone()))
+        .unwrap()
+        .register_subsystem(RenderStubSubsystem::new(log))
+        .unwrap()
+        .build()
+        .unwrap();
+
+    // M-1: Dynamically register budget subsystem bound to engine's Registry.
+    engine
+        .register_budget_subsystem(
+            ID_AUDIO,
+            SubsystemBudgetLimit {
+                soft_limit_bytes: 512,
+                hard_limit_bytes: 1024,
+            },
+        )
+        .unwrap();
+    let _tok = engine.memory().try_reserve(ID_AUDIO, 128).unwrap();
+
+    engine.initialize().unwrap();
+    engine.start().unwrap();
+    engine.step_frame(Duration::from_millis(10)).unwrap();
+
+    let snap = engine.diagnostics_snapshot();
+    // M-1 assertion: dynamic gauge visible in DiagnosticSnapshot::counters.
+    let audio_gauge = snap.counters.iter().find(|c| {
+        c.name == "hg.core.memory.subsystem_used_bytes"
+            && c.labels
+                .iter()
+                .any(|(k, v)| k == "subsystem" && v == "audio_stub")
+    });
+    assert_eq!(audio_gauge.map(|g| g.value), Some(128.0));
+
+    // M-2 assertion: per-subsystem timings populated automatically by step_frame.
+    assert_eq!(snap.subsystems.len(), 2);
+    assert_eq!(snap.subsystems[0].id, "core_sim");
+    assert_eq!(snap.subsystems[1].id, "render_stub");
+    assert!(snap.subsystems[0].fixed_summary.is_some());
+    assert!(snap.subsystems[0].frame_summary.is_some());
+
+    engine.shutdown().unwrap();
+}

@@ -190,7 +190,7 @@ struct SubsystemAccounting {
     peak_bytes: AtomicU64,
     reservations: AtomicU64,
     violations: AtomicU64,
-    used_gauge: Gauge,
+    used_gauge: Option<Gauge>,
 }
 
 struct InnerState {
@@ -216,11 +216,6 @@ struct RegistryHandles {
 /// when sharing across subsystems and [`OwnedBudgetToken`]s.
 pub struct MemoryBudgetManager {
     inner: Arc<InnerState>,
-    metrics: Arc<Mutex<Option<MetricRegistryRef>>>,
-}
-
-struct MetricRegistryRef {
-    used_gauges: HashMap<String, Gauge>,
 }
 
 impl MemoryBudgetManager {
@@ -235,14 +230,12 @@ impl MemoryBudgetManager {
         };
 
         let mut subs = HashMap::new();
-        let mut used_gauges = HashMap::new();
         for (name, limit) in config.subsystems {
             let gauge = metrics.gauge_with_unit(
                 "hg.core.memory.subsystem_used_bytes",
                 &[("subsystem", name.as_str())],
                 "bytes",
             );
-            used_gauges.insert(name.clone(), gauge.clone());
             subs.insert(
                 name.clone(),
                 Arc::new(SubsystemAccounting {
@@ -253,7 +246,7 @@ impl MemoryBudgetManager {
                     peak_bytes: AtomicU64::new(0),
                     reservations: AtomicU64::new(0),
                     violations: AtomicU64::new(0),
-                    used_gauge: gauge,
+                    used_gauge: Some(gauge),
                 }),
             );
         }
@@ -269,7 +262,6 @@ impl MemoryBudgetManager {
                 events: RwLock::new(None),
                 metrics_lock: Mutex::new(handles),
             }),
-            metrics: Arc::new(Mutex::new(Some(MetricRegistryRef { used_gauges }))),
         })
     }
 
@@ -324,25 +316,13 @@ impl MemoryBudgetManager {
             });
         }
 
-        let gauge = if let Some(reg) = metrics {
+        let used_gauge = metrics.map(|reg| {
             reg.gauge_with_unit(
                 "hg.core.memory.subsystem_used_bytes",
                 &[("subsystem", id.as_str())],
                 "bytes",
             )
-        } else {
-            // Standalone ephemeral gauge when no Registry reference is supplied at runtime.
-            let local_reg = Registry::new();
-            local_reg.gauge_with_unit(
-                "hg.core.memory.subsystem_used_bytes",
-                &[("subsystem", id.as_str())],
-                "bytes",
-            )
-        };
-
-        if let Some(ref mut mref) = *self.metrics.lock().unwrap_or_else(|e| e.into_inner()) {
-            mref.used_gauges.insert(name.clone(), gauge.clone());
-        }
+        });
 
         subs.insert(
             name.clone(),
@@ -354,7 +334,7 @@ impl MemoryBudgetManager {
                 peak_bytes: AtomicU64::new(0),
                 reservations: AtomicU64::new(0),
                 violations: AtomicU64::new(0),
-                used_gauge: gauge,
+                used_gauge,
             }),
         );
         Ok(())
@@ -502,7 +482,9 @@ impl MemoryBudgetManager {
         // Step 3: Both checks succeeded — NOW update peaks, reservation counter, and gauges.
         sub.peak_bytes.fetch_max(sub_new, Ordering::Relaxed);
         sub.reservations.fetch_add(1, Ordering::Relaxed);
-        sub.used_gauge.set(sub_new as f64);
+        if let Some(ref gauge) = sub.used_gauge {
+            gauge.set(sub_new as f64);
+        }
 
         let global_peak = self
             .inner
@@ -649,7 +631,9 @@ fn cas_release(atomic: &AtomicU64, bytes: u64) -> u64 {
 
 fn release_accounting(inner: &InnerState, sub: &SubsystemAccounting, bytes: u64) {
     let sub_after = cas_release(&sub.used_bytes, bytes);
-    sub.used_gauge.set(sub_after as f64);
+    if let Some(ref gauge) = sub.used_gauge {
+        gauge.set(sub_after as f64);
+    }
     let global_after = cas_release(&inner.global_used_bytes, bytes);
     let handles = inner.metrics_lock.lock().unwrap_or_else(|e| e.into_inner());
     handles.global_used.set(global_after as f64);

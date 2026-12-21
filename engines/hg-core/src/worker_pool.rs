@@ -240,14 +240,25 @@ impl<R> TaskHandle<R> {
     }
 
     /// Blocks up to `timeout` waiting for the task outcome.
+    ///
+    /// If `Instant::now().checked_add(timeout)` overflows (for example, `Duration::MAX`),
+    /// waits until the task completes without panicking.
     pub fn wait_timeout(self, timeout: Duration) -> Result<TaskOutcome<R>, Self> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let mut guard = self.slot.result.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(outcome) = guard.take() {
                 return Ok(outcome);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(end) = deadline else {
+                guard = self
+                    .slot
+                    .ready
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let remaining = end.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 drop(guard);
                 return Err(self);
@@ -555,10 +566,11 @@ impl WorkerPool {
         F: FnOnce(&CancelToken) -> R + Send + 'static,
         R: Send + 'static,
     {
-        let deadline = if timeout.is_zero() {
-            None
+        let has_timeout = !timeout.is_zero();
+        let deadline = if has_timeout {
+            Instant::now().checked_add(timeout)
         } else {
-            Some(Instant::now() + timeout)
+            None
         };
 
         let mut q = self.shared.lock_queue();
@@ -574,7 +586,7 @@ impl WorkerPool {
             if q.len() < self.shared.queue_capacity {
                 break;
             }
-            let Some(end) = deadline else {
+            if !has_timeout {
                 self.shared
                     .counters
                     .rejected
@@ -583,6 +595,14 @@ impl WorkerPool {
                 return Err(EngineError::WorkerQueueFull {
                     capacity: self.shared.queue_capacity,
                 });
+            }
+            let Some(end) = deadline else {
+                q = self
+                    .shared
+                    .not_full
+                    .wait(q)
+                    .unwrap_or_else(|e| e.into_inner());
+                continue;
             };
             let remaining = end.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -914,6 +934,17 @@ mod tests {
             assert_eq!(h.wait(), TaskOutcome::Completed(i * 2));
         }
         assert_eq!(pool.stats().completed, 16);
+    }
+
+    #[test]
+    fn duration_max_timeouts_do_not_panic() {
+        let (mut pool, _reg) = test_pool(1, 4);
+        let handle = pool.submit_timeout(|_| 42u32, Duration::MAX).unwrap();
+        assert_eq!(
+            handle.wait_timeout(Duration::MAX).ok(),
+            Some(TaskOutcome::Completed(42))
+        );
+        pool.shutdown();
     }
 
     #[test]

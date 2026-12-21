@@ -30,6 +30,10 @@ pub const DEFAULT_SLOW_THRESHOLD_MS: f32 = 16.67;
 pub const DEFAULT_ERROR_RING_CAPACITY: usize = 64;
 /// Maximum number of recent slow records embedded inside a [`DiagnosticSnapshot`].
 pub const DEFAULT_SNAPSHOT_SLOW_LIMIT: usize = 16;
+/// Maximum distinct subsystem timing keys retained (prevents unbounded growth).
+pub const MAX_SUBSYSTEM_TIMING_ENTRIES: usize = 128;
+/// Default rolling sample count before automatic timing window rotation.
+pub const DEFAULT_TIMING_ROTATION_SAMPLES: usize = 60_000;
 
 /// Coarse operational health derived from engine state and recent faults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,22 +57,41 @@ pub enum DiagnosticSeverity {
     Error,
 }
 
-/// Windowed timing recorder wrapper that supports clean epoch rotation.
+/// Windowed timing recorder wrapper that supports clean automatic and manual rotation.
 #[derive(Default)]
 pub struct RollingTiming {
     active: TimingRecorder,
     last_completed: Option<TimingSummary>,
+    rotate_after: Option<usize>,
 }
 
 impl RollingTiming {
-    /// Creates an empty rolling timing recorder.
+    /// Creates an empty rolling timing recorder with automatic rotation after `DEFAULT_TIMING_ROTATION_SAMPLES`.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            active: TimingRecorder::default(),
+            last_completed: None,
+            rotate_after: Some(DEFAULT_TIMING_ROTATION_SAMPLES),
+        }
     }
 
-    /// Records a positive finite duration in milliseconds.
+    /// Creates a rolling timing recorder rotating automatically after `rotate_after` samples.
+    pub fn with_rotation_limit(rotate_after: usize) -> Self {
+        Self {
+            active: TimingRecorder::default(),
+            last_completed: None,
+            rotate_after: Some(rotate_after.max(1)),
+        }
+    }
+
+    /// Records a positive finite duration in milliseconds, rotating automatically if needed.
     pub fn record_ms(&mut self, ms: f32) {
         if ms.is_finite() && ms > 0.0 {
+            if let Some(limit) = self.rotate_after {
+                if self.active.len() >= limit {
+                    let _ = self.rotate();
+                }
+            }
             self.active.record(ms);
         }
     }
@@ -196,29 +219,69 @@ pub struct EngineDiagnostics {
     slow_ring: SlowRing,
     error_ring: VecDeque<ErrorRecord>,
     error_capacity: usize,
+    unacknowledged_errors: bool,
+    rotation_samples: usize,
     slow_counter: u64,
 }
 
 impl EngineDiagnostics {
     /// Creates a new diagnostics collector with configured slow-event threshold and error ring cap.
     pub fn new(slow_threshold_ms: f32, error_capacity: usize) -> Self {
+        Self::with_rotation(
+            slow_threshold_ms,
+            error_capacity,
+            DEFAULT_TIMING_ROTATION_SAMPLES,
+        )
+    }
+
+    /// Creates a new diagnostics collector with an explicit rolling timing rotation threshold.
+    pub fn with_rotation(
+        slow_threshold_ms: f32,
+        error_capacity: usize,
+        rotation_samples: usize,
+    ) -> Self {
         let threshold = if slow_threshold_ms.is_finite() && slow_threshold_ms > 0.0 {
             slow_threshold_ms
         } else {
             DEFAULT_SLOW_THRESHOLD_MS
         };
         let cap = error_capacity.max(1);
+        let rot = rotation_samples.max(1);
         Self {
             created_at: Instant::now(),
             registry: Registry::new(),
-            frame_timing: RollingTiming::new(),
-            tick_timing: RollingTiming::new(),
+            frame_timing: RollingTiming::with_rotation_limit(rot),
+            tick_timing: RollingTiming::with_rotation_limit(rot),
             subsystem_timings: BTreeMap::new(),
             slow_ring: SlowRing::new(threshold),
             error_ring: VecDeque::with_capacity(cap.min(64)),
             error_capacity: cap,
+            unacknowledged_errors: false,
+            rotation_samples: rot,
             slow_counter: 0,
         }
+    }
+
+    /// Configures the automatic rolling timing rotation threshold for future and active recorders.
+    pub fn set_rotation_samples(&mut self, rotation_samples: usize) {
+        let rot = rotation_samples.max(1);
+        self.rotation_samples = rot;
+        self.frame_timing.rotate_after = Some(rot);
+        self.tick_timing.rotate_after = Some(rot);
+        for entry in self.subsystem_timings.values_mut() {
+            entry.fixed.rotate_after = Some(rot);
+            entry.frame.rotate_after = Some(rot);
+        }
+    }
+
+    /// Acknowledges recorded errors so [`EngineHealth::Degraded`] can recover while retaining history.
+    pub fn acknowledge_errors(&mut self) {
+        self.unacknowledged_errors = false;
+    }
+
+    /// Returns `true` if any error has been recorded since the last [`Self::acknowledge_errors`].
+    pub fn has_unacknowledged_errors(&self) -> bool {
+        self.unacknowledged_errors
     }
 
     /// Returns a reference to the engine-owned [`hg_performance::Registry`].
@@ -247,20 +310,48 @@ impl EngineDiagnostics {
     }
 
     /// Records a subsystem `fixed_update` execution duration in milliseconds.
+    ///
+    /// Bounded to [`MAX_SUBSYSTEM_TIMING_ENTRIES`] distinct subsystem keys.
     pub fn record_subsystem_fixed_ms(&mut self, id: &str, ms: f32) {
-        let entry = self.subsystem_timings.entry(id.to_owned()).or_default();
-        if ms.is_finite() && ms > 0.0 {
+        if !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        let rot = self.rotation_samples;
+        if let Some(entry) = self.subsystem_timings.get_mut(id) {
             entry.last_fixed_ms = f64::from(ms);
             entry.fixed.record_ms(ms);
+        } else if self.subsystem_timings.len() < MAX_SUBSYSTEM_TIMING_ENTRIES {
+            let mut entry = SubsystemTimingEntry {
+                last_fixed_ms: f64::from(ms),
+                last_frame_ms: 0.0,
+                fixed: RollingTiming::with_rotation_limit(rot),
+                frame: RollingTiming::with_rotation_limit(rot),
+            };
+            entry.fixed.record_ms(ms);
+            self.subsystem_timings.insert(id.to_owned(), entry);
         }
     }
 
     /// Records a subsystem `frame_update` execution duration in milliseconds.
+    ///
+    /// Bounded to [`MAX_SUBSYSTEM_TIMING_ENTRIES`] distinct subsystem keys.
     pub fn record_subsystem_frame_ms(&mut self, id: &str, ms: f32) {
-        let entry = self.subsystem_timings.entry(id.to_owned()).or_default();
-        if ms.is_finite() && ms > 0.0 {
+        if !ms.is_finite() || ms <= 0.0 {
+            return;
+        }
+        let rot = self.rotation_samples;
+        if let Some(entry) = self.subsystem_timings.get_mut(id) {
             entry.last_frame_ms = f64::from(ms);
             entry.frame.record_ms(ms);
+        } else if self.subsystem_timings.len() < MAX_SUBSYSTEM_TIMING_ENTRIES {
+            let mut entry = SubsystemTimingEntry {
+                last_fixed_ms: 0.0,
+                last_frame_ms: f64::from(ms),
+                fixed: RollingTiming::with_rotation_limit(rot),
+                frame: RollingTiming::with_rotation_limit(rot),
+            };
+            entry.frame.record_ms(ms);
+            self.subsystem_timings.insert(id.to_owned(), entry);
         }
     }
 
@@ -297,6 +388,7 @@ impl EngineDiagnostics {
             source: source.into(),
             message: message.into(),
         });
+        self.unacknowledged_errors = true;
     }
 
     /// Rotates all rolling timing windows so long-running sessions never permanently stop recording.
@@ -330,7 +422,7 @@ impl EngineDiagnostics {
 
         let health = derive_health(
             inputs.engine_state,
-            !self.error_ring.is_empty(),
+            self.unacknowledged_errors,
             inputs.frame_stats.total_dropped_ticks > 0,
             inputs.memory.total_violations > 0,
             inputs.worker_pool.panicked > 0,
@@ -459,6 +551,29 @@ mod tests {
 
         let unhealthy = diag.snapshot(sample_inputs(EngineState::Failed));
         assert_eq!(unhealthy.health, EngineHealth::Unhealthy);
+
+        // Acknowledging errors restores Healthy while keeping audit history intact.
+        diag.acknowledge_errors();
+        let recovered = diag.snapshot(sample_inputs(EngineState::Running));
+        assert_eq!(recovered.health, EngineHealth::Healthy);
+        assert_eq!(recovered.recent_errors.len(), 2);
+    }
+
+    #[test]
+    fn subsystem_timings_map_is_bounded_and_rotates_automatically() {
+        let mut diag = EngineDiagnostics::with_rotation(16.0, 4, 3);
+        for i in 0..(MAX_SUBSYSTEM_TIMING_ENTRIES + 10) {
+            diag.record_subsystem_fixed_ms(&format!("sub_{i}"), 1.0);
+        }
+        let snap = diag.snapshot(sample_inputs(EngineState::Running));
+        assert_eq!(snap.subsystems.len(), MAX_SUBSYSTEM_TIMING_ENTRIES);
+
+        // Auto-rotation keeps summaries available past the rotation limit.
+        for ms in [2.0, 4.0, 6.0, 8.0] {
+            diag.record_frame_ms(ms);
+        }
+        let after = diag.snapshot(sample_inputs(EngineState::Running));
+        assert_eq!(after.frame_timing.unwrap().count, 1);
     }
 
     #[test]

@@ -440,9 +440,26 @@ impl SubsystemRegistry {
         ctx: &mut SubsystemContext<'_>,
         dt: Duration,
     ) -> EngineResult<()> {
+        self.fixed_update_all_timed(ctx, dt, |_, _| {})
+    }
+
+    /// Runs `fixed_update` on all started subsystems and reports per-subsystem durations (ms).
+    pub fn fixed_update_all_timed<F>(
+        &mut self,
+        ctx: &mut SubsystemContext<'_>,
+        dt: Duration,
+        mut on_timing: F,
+    ) -> EngineResult<()>
+    where
+        F: FnMut(SubsystemId, f32),
+    {
         for entry in &mut self.entries {
             if entry.has_started {
-                entry.instance.fixed_update(ctx, dt)?;
+                let start = std::time::Instant::now();
+                let res = entry.instance.fixed_update(ctx, dt);
+                let ms = (start.elapsed().as_secs_f32() * 1000.0).max(0.000_1);
+                on_timing(entry.id, ms);
+                res?;
             }
         }
         Ok(())
@@ -454,9 +471,26 @@ impl SubsystemRegistry {
         ctx: &mut SubsystemContext<'_>,
         alpha: f64,
     ) -> EngineResult<()> {
+        self.frame_update_all_timed(ctx, alpha, |_, _| {})
+    }
+
+    /// Runs `frame_update` on all started subsystems and reports per-subsystem durations (ms).
+    pub fn frame_update_all_timed<F>(
+        &mut self,
+        ctx: &mut SubsystemContext<'_>,
+        alpha: f64,
+        mut on_timing: F,
+    ) -> EngineResult<()>
+    where
+        F: FnMut(SubsystemId, f32),
+    {
         for entry in &mut self.entries {
             if entry.has_started {
-                entry.instance.frame_update(ctx, alpha)?;
+                let start = std::time::Instant::now();
+                let res = entry.instance.frame_update(ctx, alpha);
+                let ms = (start.elapsed().as_secs_f32() * 1000.0).max(0.000_1);
+                on_timing(entry.id, ms);
+                res?;
             }
         }
         Ok(())

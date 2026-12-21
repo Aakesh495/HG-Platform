@@ -21,10 +21,11 @@ use crate::engine_loop::{EngineLoop, FrameStepReport, LoopConfig};
 use crate::error::{EngineError, EngineResult};
 use crate::events::{EventBus, OverflowPolicy, DEFAULT_EVENT_CHANNEL_CAPACITY};
 use crate::lifecycle::{EngineLifecycle, EngineState};
-use crate::memory::{BudgetConfig, MemoryBudgetManager};
+use crate::memory::{BudgetConfig, MemoryBudgetManager, SubsystemBudgetLimit};
 use crate::resources::ResourceStoreStats;
-use crate::subsystem::{Subsystem, SubsystemContext, SubsystemRegistry};
+use crate::subsystem::{Subsystem, SubsystemContext, SubsystemId, SubsystemRegistry};
 use crate::worker_pool::{WorkerPool, WorkerPoolConfig};
+use hg_performance::SlowSpan;
 
 /// Builder for assembling and validating an [`Engine`] instance.
 pub struct EngineBuilder {
@@ -126,6 +127,7 @@ impl EngineBuilder {
             workers,
             memory,
             diagnostics,
+            span_scratch: Vec::new(),
         })
     }
 }
@@ -139,6 +141,7 @@ pub struct Engine {
     workers: WorkerPool,
     memory: Arc<MemoryBudgetManager>,
     diagnostics: EngineDiagnostics,
+    span_scratch: Vec<(SubsystemId, f32)>,
 }
 
 impl Engine {
@@ -180,6 +183,16 @@ impl Engine {
     /// Returns a shared handle to the [`MemoryBudgetManager`].
     pub fn memory(&self) -> &Arc<MemoryBudgetManager> {
         &self.memory
+    }
+
+    /// Dynamically registers a subsystem memory budget limit bound to this engine's `Registry`.
+    pub fn register_budget_subsystem(
+        &self,
+        id: SubsystemId,
+        limit: SubsystemBudgetLimit,
+    ) -> EngineResult<()> {
+        self.memory
+            .register_subsystem_with_metrics(id, limit, Some(self.diagnostics.registry()))
     }
 
     /// Returns an immutable reference to [`EngineDiagnostics`].
@@ -287,6 +300,10 @@ impl Engine {
         let report = self.engine_loop.step_frame(wall_dt);
 
         if !report.paused {
+            let diagnostics = &mut self.diagnostics;
+            let spans = &mut self.span_scratch;
+            spans.clear();
+
             let base_tick = self
                 .engine_loop
                 .stats()
@@ -298,30 +315,46 @@ impl Engine {
                     base_tick + u64::from(step_offset) + 1,
                     report.frame_index,
                 );
-                if let Err(err) = self.subsystems.fixed_update_all(&mut ctx, report.fixed_dt) {
-                    self.diagnostics
-                        .record_error("fixed_update", err.to_string());
+                let res =
+                    self.subsystems
+                        .fixed_update_all_timed(&mut ctx, report.fixed_dt, |id, ms| {
+                            diagnostics.record_subsystem_fixed_ms(id.as_str(), ms);
+                            spans.push((id, ms));
+                        });
+                if let Err(err) = res {
+                    diagnostics.record_error("fixed_update", err.to_string());
                     return Err(err);
                 }
                 let tick_ms = (tick_start.elapsed().as_secs_f32() * 1000.0).max(0.000_1);
-                self.diagnostics.record_tick_ms(tick_ms);
+                diagnostics.record_tick_ms(tick_ms);
             }
 
             let mut frame_ctx =
                 SubsystemContext::new(self.engine_loop.stats().tick_index, report.frame_index);
-            if let Err(err) = self
-                .subsystems
-                .frame_update_all(&mut frame_ctx, report.alpha)
-            {
-                self.diagnostics
-                    .record_error("frame_update", err.to_string());
+            let res =
+                self.subsystems
+                    .frame_update_all_timed(&mut frame_ctx, report.alpha, |id, ms| {
+                        diagnostics.record_subsystem_frame_ms(id.as_str(), ms);
+                        spans.push((id, ms));
+                    });
+            if let Err(err) = res {
+                diagnostics.record_error("frame_update", err.to_string());
                 return Err(err);
             }
 
             let frame_ms = (frame_start.elapsed().as_secs_f32() * 1000.0).max(0.000_1);
-            self.diagnostics.record_frame_ms(frame_ms);
-            self.diagnostics
-                .maybe_record_slow("frame", frame_ms, Vec::new);
+            diagnostics.record_frame_ms(frame_ms);
+            diagnostics.maybe_record_slow("frame", frame_ms, || {
+                spans
+                    .iter()
+                    .map(|&(id, wall_ms)| SlowSpan {
+                        name: id.as_str().to_owned(),
+                        wall_ms,
+                        cpu_ms: None,
+                        depth: 0,
+                    })
+                    .collect()
+            });
         }
 
         Ok(report)
