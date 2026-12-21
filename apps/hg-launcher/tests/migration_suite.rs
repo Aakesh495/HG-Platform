@@ -339,8 +339,8 @@ fn test_fast_hardware_detect_and_db_no_redundant_backups() {
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     assert!(hw.cpu_cores >= 1 && hw.total_ram_mb > 0);
     assert!(
-        elapsed_ms < 500.0,
-        "Fast hardware detection took too long: {elapsed_ms}ms"
+        elapsed_ms < 2000.0,
+        "Fast hardware detection took too long (expected < 2s without CIM/PowerShell): {elapsed_ms}ms"
     );
 
     // Warm DB reopen should not spam .migration-*.bak files

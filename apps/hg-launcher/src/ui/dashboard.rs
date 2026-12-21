@@ -8,8 +8,8 @@ use crate::ui::components::{
 };
 use crate::ui::theme::{card_frame, elevated_card_frame, pill_badge, HgPalette};
 use crate::utils::append_log_file;
-use chrono::{DateTime, Local, Utc};
 use egui::{Color32, Pos2, Rect, RichText, Rounding, Stroke, Ui, Vec2};
+use hg_logging::{format_unix_millis_utc, unix_millis_now};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -20,11 +20,7 @@ fn format_timestamp_rel(ms: Option<i64>) -> String {
     let Some(ts) = ms else {
         return "Never played".to_string();
     };
-    let Some(dt) = DateTime::from_timestamp_millis(ts) else {
-        return "Unknown".to_string();
-    };
-    let local: DateTime<Local> = dt.into();
-    local.format("%Y-%m-%d %H:%M").to_string()
+    format_unix_millis_utc(ts)
 }
 
 fn ensure_hero_banner(ctx: &egui::Context, state: &mut AppState) {
@@ -895,7 +891,7 @@ pub fn trigger_launch(state: &mut AppState, mut inst: crate::database::models::I
 
                 let prep_ms = click_t0.elapsed().as_secs_f64() * 1000.0;
                 let pid = child.id();
-                inst.last_played_at = Some(Utc::now().timestamp_millis());
+                inst.last_played_at = Some(unix_millis_now());
                 let _ = db.upsert_installation(&inst);
 
                 let _ = tx.send(AppEvent::GameStarted {

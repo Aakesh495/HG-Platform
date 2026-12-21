@@ -555,7 +555,7 @@ async fn handle_connection(
                             "seq": seq,
                             "healthy": state.last_store_error.is_none(),
                             "uptimeMs": started.elapsed().as_millis() as u64,
-                            "timestamp": chrono::Utc::now().to_rfc3339(),
+                            "timestamp": hg_logging::utc_rfc3339_now(),
                             "ipcRequests": state.metrics.ipc_requests.get(),
                         }),
                     ),

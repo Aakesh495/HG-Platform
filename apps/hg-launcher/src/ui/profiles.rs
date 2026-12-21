@@ -7,19 +7,15 @@ use crate::ui::dashboard::{trigger_install, trigger_launch};
 use crate::ui::multiplayer::render_multiplayer;
 use crate::ui::theme::{card_frame, page_header, pill_badge, HgPalette};
 use crate::ui::worlds::render_worlds;
-use chrono::{DateTime, Local, Utc};
 use egui::{Color32, RichText, Ui, Vec2};
+use hg_logging::{format_unix_millis_utc, unix_millis_now};
 use uuid::Uuid;
 
 fn fmt_last_played(ms: Option<i64>) -> String {
     let Some(ts) = ms else {
         return "Never played".to_string();
     };
-    let Some(dt) = DateTime::from_timestamp_millis(ts) else {
-        return "Unknown".to_string();
-    };
-    let local: DateTime<Local> = dt.into();
-    local.format("%b %d, %Y %H:%M").to_string()
+    format_unix_millis_utc(ts)
 }
 
 pub fn render_profiles(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
@@ -186,7 +182,7 @@ pub fn render_profiles(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                     performance_mode: PerformanceMode::Balanced,
                     icon: "blue".to_string(),
                     last_played_at: None,
-                    created_at: Utc::now().timestamp_millis(),
+                    created_at: unix_millis_now(),
                     is_installed: false,
                     integrity_status: "unknown".to_string(),
                 };

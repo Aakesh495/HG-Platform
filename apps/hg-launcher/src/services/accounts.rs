@@ -2,7 +2,7 @@ use crate::database::models::{AccountProfile, AccountType};
 use crate::database::LauncherDatabase;
 use crate::security::SecretProtector;
 use anyhow::{anyhow, Result};
-use chrono::Utc;
+use hg_logging::unix_millis_now;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,7 +37,7 @@ pub fn create_offline_account(db: &LauncherDatabase, username: &str) -> Result<A
             "Offline username must be 2–16 characters (letters, numbers, underscore)."
         ));
     }
-    let now = Utc::now().timestamp_millis();
+    let now = unix_millis_now();
     let uuid = offline_player_uuid(trimmed);
     let acc = AccountProfile {
         id: Uuid::new_v4().to_string(),
@@ -215,7 +215,7 @@ pub async fn complete_ms_device_code(
     })
     .to_string();
     let encrypted_blob = protector.encrypt(&secret_payload)?;
-    let now = Utc::now().timestamp_millis();
+    let now = unix_millis_now();
 
     let acc = AccountProfile {
         id: Uuid::new_v4().to_string(),

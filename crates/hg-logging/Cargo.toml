@@ -8,9 +8,9 @@ authors.workspace = true
 description = "Redacted structured logging with bounded memory ring buffer and size-rotated file output for HG Platform"
 
 [dependencies]
-chrono.workspace = true
 hg-security = { path = "../hg-security" }
 serde.workspace = true
+time.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

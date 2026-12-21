@@ -3,7 +3,7 @@ use crate::database::LauncherDatabase;
 use crate::security::{compute_file_hash, sanitize_file_name, HashAlgorithm};
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use chrono::Utc;
+use hg_logging::unix_millis_now;
 use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
 use reqwest::Client;
 use serde::Deserialize;
@@ -46,7 +46,7 @@ pub fn ensure_default_skin(db: &LauncherDatabase, data_dir: &Path) -> Result<()>
         fs::write(&default_path, DEFAULT_SKIN_BYTES)?;
     }
     let sha256 = compute_file_hash(&default_path, HashAlgorithm::Sha256)?;
-    let now = Utc::now().timestamp_millis();
+    let now = unix_millis_now();
     let existing = db.list_skins(true)?;
 
     if !existing.iter().any(|s| s.id == DEFAULT_SKIN_ID) {
@@ -301,7 +301,7 @@ pub fn import_skin_from_bytes(
     fs::write(&file_path, &normalized)?;
 
     let sha256 = compute_file_hash(&file_path, HashAlgorithm::Sha256)?;
-    let now = Utc::now().timestamp_millis();
+    let now = unix_millis_now();
     let entry = SkinEntry {
         id,
         name: name.trim().to_string(),

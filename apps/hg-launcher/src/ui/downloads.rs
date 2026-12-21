@@ -4,8 +4,8 @@ use crate::ui::components::{
 };
 use crate::ui::dashboard::trigger_install;
 use crate::ui::theme::{card_frame, page_header, pill_badge, HgPalette};
-use chrono::{DateTime, Local};
 use egui::{RichText, Ui, Vec2};
+use hg_logging::format_unix_millis_hms_utc;
 use std::sync::atomic::Ordering;
 
 fn format_bytes(bytes: u64) -> String {
@@ -154,12 +154,7 @@ pub fn render_downloads(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                                 };
                                 status_pill(ui, &item.status.to_uppercase(), st_col, pal);
                             });
-                            let ts_str = DateTime::from_timestamp_millis(item.timestamp)
-                                .map(|dt| {
-                                    let local: DateTime<Local> = dt.into();
-                                    local.format("%H:%M:%S").to_string()
-                                })
-                                .unwrap_or_default();
+                            let ts_str = format_unix_millis_hms_utc(item.timestamp);
                             ui.label(
                                 RichText::new(format!(
                                     "{}  •  Size: {}  •  {}",

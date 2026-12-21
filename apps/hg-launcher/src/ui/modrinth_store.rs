@@ -9,8 +9,8 @@ use crate::ui::components::{
     danger_button, empty_state_card, primary_button, secondary_button, skeleton_card, status_pill,
 };
 use crate::ui::theme::{card_frame, page_header, pill_badge, HgPalette};
-use chrono::Utc;
 use egui::{Color32, RichText, Ui, Vec2};
+use hg_logging::unix_millis_now;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -337,7 +337,7 @@ fn render_modrinth_hit_card(ui: &mut Ui, state: &mut AppState, hit: &ModrinthHit
                                                 files.len(),
                                                 files.join(", ")
                                             ),
-                                            timestamp: Utc::now().timestamp_millis(),
+                                            timestamp: unix_millis_now(),
                                             retry_installation_id: None,
                                         }));
                                     let _ = tx.send(AppEvent::ModInstallFinished {
@@ -358,7 +358,7 @@ fn render_modrinth_hit_card(ui: &mut Ui, state: &mut AppState, hit: &ModrinthHit
                                             status: "failed".to_string(),
                                             size_bytes: 0,
                                             details: e.to_string(),
-                                            timestamp: Utc::now().timestamp_millis(),
+                                            timestamp: unix_millis_now(),
                                             retry_installation_id: None,
                                         }));
                                     let _ = tx.send(AppEvent::ModInstallFinished {

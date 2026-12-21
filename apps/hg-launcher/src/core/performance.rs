@@ -2,7 +2,7 @@ use crate::core::hardware::HardwareSpecs;
 use crate::database::models::{BenchmarkRun, Installation, LoaderType, PerformanceMode};
 use crate::database::LauncherDatabase;
 use anyhow::Result;
-use chrono::Utc;
+use hg_logging::unix_millis_now;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::fs;
@@ -309,7 +309,7 @@ pub fn run_native_benchmark(
             io_ms
         ),
         source: "native_rust_bench".to_string(),
-        created_at: Utc::now().timestamp_millis(),
+        created_at: unix_millis_now(),
     };
 
     db.insert_benchmark(&run)?;

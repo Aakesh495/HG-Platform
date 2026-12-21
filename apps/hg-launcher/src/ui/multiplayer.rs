@@ -5,8 +5,8 @@ use crate::ui::components::{
     danger_button, empty_state_card, primary_button, secondary_button, status_pill,
 };
 use crate::ui::theme::{card_frame, HgPalette};
-use chrono::Utc;
 use egui::{RichText, Ui, Vec2};
+use hg_logging::unix_millis_now;
 use uuid::Uuid;
 
 pub fn render_multiplayer(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
@@ -49,7 +49,7 @@ pub fn render_multiplayer(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                         is_favorite: false,
                         offline_permitted: false,
                         notes: None,
-                        created_at: Utc::now().timestamp_millis(),
+                        created_at: unix_millis_now(),
                     };
                     let _ = state.db.upsert_server(&srv);
                     state.new_server_name.clear();

@@ -1,4 +1,3 @@
-use chrono::Utc;
 use hg_security::redact_secrets;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -6,6 +5,56 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use time::format_description::well_known::Rfc3339;
+use time::macros::format_description;
+use time::OffsetDateTime;
+
+/// Current UTC Unix timestamp in milliseconds.
+pub fn unix_millis_now() -> i64 {
+    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+/// Current UTC timestamp formatted as RFC 3339.
+pub fn utc_rfc3339_now() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| unix_millis_now().to_string())
+}
+
+/// Current UTC timestamp formatted as RFC 3339 with millisecond precision.
+pub fn utc_rfc3339_millis_now() -> String {
+    let fmt =
+        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z");
+    OffsetDateTime::now_utc()
+        .format(&fmt)
+        .unwrap_or_else(|_| utc_rfc3339_now())
+}
+
+/// Current UTC compact timestamp (`YYYYMMDD-HHMMSS-mmm`) suitable for backup filenames.
+pub fn utc_compact_timestamp_now() -> String {
+    let fmt = format_description!("[year][month][day]-[hour][minute][second]-[subsecond digits:3]");
+    OffsetDateTime::now_utc()
+        .format(&fmt)
+        .unwrap_or_else(|_| unix_millis_now().to_string())
+}
+
+/// Formats a Unix millisecond timestamp as `YYYY-MM-DD HH:MM UTC`.
+pub fn format_unix_millis_utc(ms: i64) -> String {
+    let fmt = format_description!("[year]-[month]-[day] [hour]:[minute] UTC");
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .ok()
+        .and_then(|dt| dt.format(&fmt).ok())
+        .unwrap_or_else(|| "Unknown".to_string())
+}
+
+/// Formats a Unix millisecond timestamp as `HH:MM:SS UTC`.
+pub fn format_unix_millis_hms_utc(ms: i64) -> String {
+    let fmt = format_description!("[hour]:[minute]:[second] UTC");
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .ok()
+        .and_then(|dt| dt.format(&fmt).ok())
+        .unwrap_or_default()
+}
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB rollover
 const DEFAULT_RING_CAPACITY: usize = 1000;
@@ -44,7 +93,7 @@ impl MemoryLogStore {
             guard.pop_front();
         }
         guard.push_back(LogEntry {
-            timestamp: Utc::now().timestamp_millis(),
+            timestamp: unix_millis_now(),
             level: level.to_string(),
             message: redact_secrets(msg),
         });
@@ -102,7 +151,7 @@ pub fn append_named_log_file(data_dir: &Path, file_name: &str, level: &str, msg:
         }
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
-        let ts = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let ts = utc_rfc3339_millis_now();
         let safe = redact_secrets(msg);
         let _ = writeln!(file, "[{ts}] [{level}] {safe}");
     }

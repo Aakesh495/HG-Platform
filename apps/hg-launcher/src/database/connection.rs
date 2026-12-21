@@ -8,7 +8,7 @@ use crate::database::models::{
     ServerEntry, SkinEntry, SkinSearchHistoryEntry,
 };
 use anyhow::Result;
-use chrono::Utc;
+use hg_logging::unix_millis_now;
 use rusqlite::{params, Connection};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -177,7 +177,7 @@ impl LauncherDatabase {
 
     pub fn switch_account(&self, account_id: &str) -> Result<()> {
         let conn = self.lock_conn();
-        let now = Utc::now().timestamp_millis();
+        let now = unix_millis_now();
         conn.execute("UPDATE accounts SET is_active = 0", [])?;
         conn.execute(
             "UPDATE accounts SET is_active = 1, last_used_at = ?2 WHERE id = ?1",
@@ -710,7 +710,7 @@ impl LauncherDatabase {
         let conn = self.lock_conn();
         conn.execute(
             "INSERT OR IGNORE INTO skin_categories (name, created_at) VALUES (?1, ?2)",
-            params![name, Utc::now().timestamp_millis()],
+            params![name, unix_millis_now()],
         )?;
         Ok(())
     }

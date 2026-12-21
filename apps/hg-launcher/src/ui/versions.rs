@@ -4,8 +4,8 @@ use crate::minecraft::fetch_mojang_manifest;
 use crate::ui::components::{empty_state_card, primary_button, secondary_button, skeleton_card};
 use crate::ui::dashboard::trigger_install;
 use crate::ui::theme::{card_frame, page_header, pill_badge, HgPalette};
-use chrono::Utc;
 use egui::{Color32, RichText, Ui, Vec2};
+use hg_logging::unix_millis_now;
 use uuid::Uuid;
 
 pub fn fetch_manifest_async(state: &mut AppState) {
@@ -232,7 +232,7 @@ fn create_installation_record(state: &AppState, mc_ver: &str, loader: LoaderType
         performance_mode: PerformanceMode::Balanced,
         icon: "blue".to_string(),
         last_played_at: None,
-        created_at: Utc::now().timestamp_millis(),
+        created_at: unix_millis_now(),
         is_installed: false,
         integrity_status: "unknown".to_string(),
     }

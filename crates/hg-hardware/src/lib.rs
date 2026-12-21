@@ -130,13 +130,11 @@ fn collect_heavy_processes(sys: &System) -> Vec<HeavyProcessInfo> {
 
 /// Fast, non-blocking hardware detection suitable for application startup.
 pub fn detect_hardware_specs_fast() -> HardwareSpecs {
-    let mut sys = System::new_with_specifics(
+    let sys = System::new_with_specifics(
         RefreshKind::new()
             .with_cpu(CpuRefreshKind::new())
             .with_memory(MemoryRefreshKind::everything()),
     );
-    sys.refresh_cpu_list(CpuRefreshKind::new());
-    sys.refresh_memory();
 
     let cpu_model = sys
         .cpus()

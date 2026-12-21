@@ -22,7 +22,7 @@ use crate::skin_manager::{
 };
 use crate::utils::MemoryLogStore;
 use anyhow::Result;
-use chrono::Utc;
+use hg_logging::unix_millis_now;
 use reqwest::Client;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -832,7 +832,7 @@ impl AppState {
     pub fn push_persistent_notif(&mut self, title: &str, message: &str, notif_type: &str) {
         let n = LauncherNotification {
             id: Uuid::new_v4().to_string(),
-            timestamp: Utc::now().timestamp_millis(),
+            timestamp: unix_millis_now(),
             notif_type: notif_type.to_string(),
             title: title.to_string(),
             message: message.to_string(),
@@ -939,7 +939,7 @@ impl AppState {
                                 status: p.status.clone(),
                                 size_bytes: p.total_bytes.max(p.downloaded_bytes),
                                 details: p.error.clone().unwrap_or_else(|| p.stage.clone()),
-                                timestamp: Utc::now().timestamp_millis(),
+                                timestamp: unix_millis_now(),
                                 retry_installation_id: Some(p.task_id.clone()),
                             },
                         );

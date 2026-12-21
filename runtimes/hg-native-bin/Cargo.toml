@@ -12,7 +12,6 @@ name = "hg-native"
 path = "src/main.rs"
 
 [dependencies]
-chrono.workspace = true
 hg-chunk-store = { path = "../../engines/hg-chunk-store" }
 hg-ipc = { path = "../../crates/hg-ipc" }
 hg-logging = { path = "../../crates/hg-logging" }

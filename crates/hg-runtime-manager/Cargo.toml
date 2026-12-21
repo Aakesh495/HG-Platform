@@ -10,7 +10,6 @@ description = "Central multi-runtime registry, lifecycle supervisor, crash isola
 [dependencies]
 hg-logging = { path = "../hg-logging" }
 hg-runtime-api = { path = "../hg-runtime-api" }
-tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

@@ -1,6 +1,6 @@
 use crate::database::models::{LauncherSettings, ThemePreset, WindowsOptimizationState};
 use anyhow::{anyhow, Result};
-use chrono::Utc;
+use hg_logging::utc_compact_timestamp_now;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::fs;
@@ -15,7 +15,7 @@ pub fn backup_existing_database(db_path: &Path) -> Result<Option<PathBuf>> {
     if !db_path.exists() {
         return Ok(None);
     }
-    let ts = Utc::now().format("%Y%m%d-%H%M%S-%3f");
+    let ts = utc_compact_timestamp_now();
     let backup_name = format!(
         "{}.migration-{}.bak",
         db_path

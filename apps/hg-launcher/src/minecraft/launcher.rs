@@ -622,49 +622,74 @@ async fn download_version_libraries(
     Ok(())
 }
 
+fn is_two_token_jvm_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--add-opens"
+            | "--add-exports"
+            | "--add-modules"
+            | "--add-reads"
+            | "--patch-module"
+            | "--module-path"
+            | "-p"
+            | "--upgrade-module-path"
+            | "--limit-modules"
+    )
+}
+
 fn collect_json_jvm_args(doc: &Value, subst: &dyn Fn(&str) -> String, out: &mut Vec<String>) {
     let Some(arr) = doc["arguments"]["jvm"].as_array() else {
         return;
     };
-    let mut skip_next_cp = false;
+    let mut raw_tokens = Vec::new();
     for item in arr {
         if let Some(s) = item.as_str() {
-            if skip_next_cp {
-                skip_next_cp = false;
-                continue;
-            }
-            if s == "-cp" || s == "-classpath" {
-                skip_next_cp = true;
-                continue;
-            }
-            let val = subst(s);
-            if !val.trim().is_empty() && !out.iter().any(|x| x == &val) {
-                out.push(val);
-            }
+            raw_tokens.push(subst(s));
         } else if let Some(obj) = item.as_object() {
             if !evaluate_rules(obj.get("rules").and_then(|r| r.as_array())) {
                 continue;
             }
             match obj.get("value") {
-                Some(Value::String(s)) => {
-                    let val = subst(s);
-                    if !val.trim().is_empty() && !out.iter().any(|x| x == &val) {
-                        out.push(val);
-                    }
-                }
+                Some(Value::String(s)) => raw_tokens.push(subst(s)),
                 Some(Value::Array(vals)) => {
                     for v in vals {
                         if let Some(s) = v.as_str() {
-                            let val = subst(s);
-                            if !val.trim().is_empty() && !out.iter().any(|x| x == &val) {
-                                out.push(val);
-                            }
+                            raw_tokens.push(subst(s));
                         }
                     }
                 }
                 _ => {}
             }
         }
+    }
+
+    let mut i = 0;
+    while i < raw_tokens.len() {
+        let tok = raw_tokens[i].as_str();
+        if tok.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        if tok == "-cp" || tok == "-classpath" {
+            i += if i + 1 < raw_tokens.len() { 2 } else { 1 };
+            continue;
+        }
+        // Group flag+operand pairs (e.g. repeated --add-opens / --add-exports used by NeoForge/Forge)
+        // so deduplication only removes exact identical pairs instead of stripping the flag keyword.
+        if is_two_token_jvm_flag(tok) && i + 1 < raw_tokens.len() {
+            let operand = raw_tokens[i + 1].as_str();
+            let already_present = out.windows(2).any(|w| w[0] == tok && w[1] == operand);
+            if !already_present {
+                out.push(tok.to_string());
+                out.push(operand.to_string());
+            }
+            i += 2;
+            continue;
+        }
+        if !out.iter().any(|x| x == tok) {
+            out.push(tok.to_string());
+        }
+        i += 1;
     }
 }
 
@@ -968,4 +993,44 @@ pub fn launch_minecraft_process_instrumented(
     let child = cmd.spawn()?;
     timings.spawn_ms = t_spawn.elapsed().as_secs_f64() * 1000.0;
     Ok((child, timings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn collect_json_jvm_args_preserves_repeated_pair_flags_and_dedups_exact_pairs() {
+        let doc = json!({
+            "arguments": {
+                "jvm": [
+                    "--add-opens", "java.base/java.util.jar=cpw.mods.securejarhandler",
+                    "--add-opens", "java.base/java.lang.invoke=cpw.mods.securejarhandler",
+                    "--add-opens", "java.base/java.lang.invoke=cpw.mods.securejarhandler",
+                    "--add-exports", "java.base/sun.security.util=cpw.mods.securejarhandler",
+                    "--add-exports", "jdk.naming.dns/com.sun.jndi.dns=java.naming",
+                    "-cp", "ignored.jar",
+                    "-Dfoo=bar",
+                    "-Dfoo=bar"
+                ]
+            }
+        });
+        let mut out = Vec::new();
+        collect_json_jvm_args(&doc, &|s| s.to_string(), &mut out);
+        assert_eq!(
+            out,
+            vec![
+                "--add-opens",
+                "java.base/java.util.jar=cpw.mods.securejarhandler",
+                "--add-opens",
+                "java.base/java.lang.invoke=cpw.mods.securejarhandler",
+                "--add-exports",
+                "java.base/sun.security.util=cpw.mods.securejarhandler",
+                "--add-exports",
+                "jdk.naming.dns/com.sun.jndi.dns=java.naming",
+                "-Dfoo=bar",
+            ]
+        );
+    }
 }

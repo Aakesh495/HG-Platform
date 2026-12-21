@@ -38,7 +38,7 @@ fn install_panic_hook() {
             .append(true)
             .open(&crash_path)
         {
-            let ts = chrono::Utc::now().to_rfc3339();
+            let ts = hg_logging::utc_rfc3339_now();
             let _ = writeln!(f, "[{ts}] PANIC: {info}");
         }
         default_hook(info);
