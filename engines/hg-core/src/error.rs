@@ -3,6 +3,7 @@
 use thiserror::Error;
 
 use crate::lifecycle::EngineState;
+use crate::subsystem::SubsystemId;
 
 /// Typed errors returned when validating [`EngineConfig`](crate::EngineConfig).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -53,12 +54,83 @@ pub enum EngineError {
         /// Human-readable description of the cleanup failure.
         message: String,
     },
+    /// Attempted to register a subsystem with a duplicate ID or Rust type.
+    #[error("duplicate subsystem registered: {id}")]
+    DuplicateSubsystem {
+        /// Conflicting subsystem identifier.
+        id: SubsystemId,
+    },
+    /// A subsystem declared itself as its own dependency.
+    #[error("subsystem '{subsystem}' cannot depend on itself")]
+    SelfDependency {
+        /// Offending subsystem identifier.
+        subsystem: SubsystemId,
+    },
+    /// A subsystem declared a dependency that is not registered.
+    #[error("subsystem '{subsystem}' depends on missing subsystem '{dependency}'")]
+    MissingDependency {
+        /// Subsystem declaring the missing dependency.
+        subsystem: SubsystemId,
+        /// Missing dependency identifier.
+        dependency: SubsystemId,
+    },
+    /// Subsystem dependency graph contains a cycle.
+    #[error("circular subsystem dependency detected: {}", format_cycle(cycle))]
+    CyclicDependency {
+        /// Subsystem identifiers participating in the cycle.
+        cycle: Vec<SubsystemId>,
+    },
+    /// Attempted to register a subsystem after the registry was resolved or initialized.
+    #[error("cannot register subsystem '{id}' after registry has been locked ({reason})")]
+    RegistryLocked {
+        /// Subsystem identifier that could not be registered.
+        id: SubsystemId,
+        /// Reason the registry is locked.
+        reason: &'static str,
+    },
+    /// One or more subsystems failed during initialization.
+    #[error("subsystem '{subsystem}' initialization failed: {message}")]
+    SubsystemInitFailed {
+        /// Failing subsystem identifier.
+        subsystem: SubsystemId,
+        /// Primary initialization error message.
+        message: String,
+        /// Any secondary errors encountered while unwinding initialized subsystems.
+        cleanup_errors: Vec<String>,
+    },
+    /// One or more subsystems failed during startup.
+    #[error("subsystem '{subsystem}' start failed: {message}")]
+    SubsystemStartFailed {
+        /// Failing subsystem identifier.
+        subsystem: SubsystemId,
+        /// Primary start error message.
+        message: String,
+        /// Any secondary errors encountered while unwinding subsystems.
+        cleanup_errors: Vec<String>,
+    },
+    /// One or more subsystems failed during shutdown.
+    #[error("subsystem shutdown encountered errors: {}", errors.join("; "))]
+    SubsystemShutdownFailed {
+        /// All collected shutdown error messages.
+        errors: Vec<String>,
+    },
     /// General engine failure with a diagnostic message.
     #[error("engine failure: {message}")]
     Failed {
         /// Human-readable description of the failure.
         message: String,
     },
+}
+
+fn format_cycle(cycle: &[SubsystemId]) -> String {
+    let mut out = String::new();
+    for (idx, id) in cycle.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(" -> ");
+        }
+        out.push_str(id.as_str());
+    }
+    out
 }
 
 /// Convenience result alias using [`EngineError`].
