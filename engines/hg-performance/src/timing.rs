@@ -40,6 +40,13 @@ impl TimingRecorder {
         self.times.is_empty()
     }
 
+    /// Clears all recorded samples and resets the `incomplete` flag so a new
+    /// diagnostic window can be recorded without allocating a fresh recorder.
+    pub fn reset(&mut self) {
+        self.times.clear();
+        self.incomplete = false;
+    }
+
     pub fn snapshot(&self) -> Option<TimingSummary> {
         if self.incomplete || self.times.is_empty() {
             return None;
@@ -101,5 +108,21 @@ mod tests {
             recorder.record(100.0);
             assert!(recorder.finish().is_none());
         }
+    }
+
+    #[test]
+    fn reset_clears_samples_and_recovers_from_incomplete_state() {
+        let mut recorder = TimingRecorder::default();
+        recorder.record(10.0);
+        recorder.record(f32::NAN); // marks incomplete
+        assert!(recorder.snapshot().is_none());
+
+        recorder.reset();
+        assert!(recorder.is_empty());
+        recorder.record(4.0);
+        recorder.record(8.0);
+        let summary = recorder.snapshot().expect("summary after reset");
+        assert_eq!(summary.count, 2);
+        assert_eq!(summary.slowest_1pct_ms, 8.0);
     }
 }
