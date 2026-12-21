@@ -1,5 +1,5 @@
-use crate::app::AppState;
-use crate::minecraft::backup_world_zip;
+use crate::app::{AppEvent, AppState};
+use crate::minecraft::{backup_world_zip, restore_world_zip};
 use crate::ui::components::{empty_state_card, primary_button, secondary_button, status_pill};
 use crate::ui::theme::{card_frame, HgPalette};
 use egui::{RichText, Ui, Vec2};
@@ -103,6 +103,54 @@ pub fn render_worlds(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                                         ),
                                         Err(e) => state.notify(format!("Backup failed: {e}"), true),
                                     }
+                                }
+                            }
+                            if secondary_button(ui, "Restore ZIP...", Vec2::new(112.0, 30.0), pal)
+                                .clicked()
+                            {
+                                if let Some(src_zip) = rfd::FileDialog::new()
+                                    .add_filter("ZIP Archive", &["zip"])
+                                    .pick_file()
+                                {
+                                    let target_dir = std::path::PathBuf::from(&w.path);
+                                    let name = w.level_name.clone();
+                                    let tx = state.tx.clone();
+                                    state.notify(
+                                        format!("Restoring world '{}' safely...", name),
+                                        false,
+                                    );
+                                    state.runtime.spawn(async move {
+                                        match tokio::task::spawn_blocking(move || {
+                                            restore_world_zip(&src_zip, &target_dir)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(n)) => {
+                                                let _ = tx.send(AppEvent::Toast(
+                                                    format!(
+                                                        "Restored world '{}' ({n} files).",
+                                                        name
+                                                    ),
+                                                    false,
+                                                ));
+                                                let _ = tx.send(AppEvent::RefreshAll);
+                                            }
+                                            Ok(Err(e)) => {
+                                                let _ = tx.send(AppEvent::Toast(
+                                                    format!(
+                                                        "Restore failed (original kept intact): {e}"
+                                                    ),
+                                                    true,
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                let _ = tx.send(AppEvent::Toast(
+                                                    format!("Restore task panicked: {e}"),
+                                                    true,
+                                                ));
+                                            }
+                                        }
+                                    });
                                 }
                             }
                         });

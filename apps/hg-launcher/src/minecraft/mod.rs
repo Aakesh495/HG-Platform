@@ -17,5 +17,6 @@ pub use versions::{
     fetch_neoforge_versions, fetch_quilt_loader_versions, MojangVersionEntry,
 };
 pub use world_profiles::{
-    backup_world_zip, list_worlds, ping_minecraft_server, ServerStatusResult, WorldInfo,
+    backup_world_zip, list_worlds, ping_minecraft_server, restore_world_zip, ServerStatusResult,
+    WorldInfo,
 };

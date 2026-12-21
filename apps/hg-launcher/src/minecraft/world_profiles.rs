@@ -240,6 +240,24 @@ pub fn backup_world_zip(world_dir: &Path, dest_zip: &Path) -> Result<u64> {
     Ok(fs::metadata(dest_zip)?.len())
 }
 
+/// Restores a zipped Minecraft world backup into `target_world_dir` via staged extraction and swap.
+///
+/// The existing world directory is preserved untouched if validation or extraction fails
+/// (including corrupt zips, zip-slip traversal entries, or symlink entries).
+pub fn restore_world_zip(zip_path: &Path, target_world_dir: &Path) -> Result<usize> {
+    if !zip_path.is_file() {
+        return Err(anyhow!(
+            "World backup zip not found: {}",
+            zip_path.display()
+        ));
+    }
+    crate::security::extract_zip_to_staged_and_swap(
+        zip_path,
+        target_world_dir,
+        crate::security::SafeExtractOptions::default(),
+    )
+}
+
 // --- Multiplayer TCP Server List Ping (SLP) ---
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -428,5 +446,59 @@ pub fn ping_minecraft_server(server_id: &str, host: &str, port: u16) -> ServerSt
             .to_string(),
         protocol_version: val["version"]["protocol"].as_i64().map(|v| v as i32),
         error: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_backup_and_restore_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let world_dir = dir.path().join("MyWorld");
+        fs::create_dir_all(world_dir.join("region")).unwrap();
+        fs::write(world_dir.join("level.dat"), b"LEVEL_V1").unwrap();
+        fs::write(world_dir.join("region/r.0.0.mca"), b"CHUNK_DATA").unwrap();
+
+        let zip_path = dir.path().join("myworld-bak.zip");
+        let sz = backup_world_zip(&world_dir, &zip_path).unwrap();
+        assert!(sz > 0);
+
+        // Mutate world then restore from backup.
+        fs::write(world_dir.join("level.dat"), b"CORRUPTED").unwrap();
+        let restored = restore_world_zip(&zip_path, &world_dir).unwrap();
+        assert_eq!(restored, 2);
+        assert_eq!(fs::read(world_dir.join("level.dat")).unwrap(), b"LEVEL_V1");
+        assert_eq!(
+            fs::read(world_dir.join("region/r.0.0.mca")).unwrap(),
+            b"CHUNK_DATA"
+        );
+    }
+
+    #[test]
+    fn world_restore_preserves_existing_on_corrupt_or_traversal_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let world_dir = dir.path().join("SafeWorld");
+        fs::create_dir_all(&world_dir).unwrap();
+        fs::write(world_dir.join("level.dat"), b"KEEP").unwrap();
+
+        let bad_zip = dir.path().join("bad.zip");
+        fs::write(&bad_zip, b"not-a-zip").unwrap();
+        assert!(restore_world_zip(&bad_zip, &world_dir).is_err());
+        assert_eq!(fs::read(world_dir.join("level.dat")).unwrap(), b"KEEP");
+
+        let slip_zip = dir.path().join("slip.zip");
+        {
+            let f = File::create(&slip_zip).unwrap();
+            let mut zw = ZipWriter::new(f);
+            zw.start_file("../escape.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(restore_world_zip(&slip_zip, &world_dir).is_err());
+        assert_eq!(fs::read(world_dir.join("level.dat")).unwrap(), b"KEEP");
+        assert!(!dir.path().join("escape.txt").exists());
     }
 }
