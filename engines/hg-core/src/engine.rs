@@ -214,7 +214,14 @@ impl Engine {
     pub fn initialize(&mut self) -> EngineResult<()> {
         self.lifecycle.begin_initialize()?;
         let stats = self.engine_loop.stats();
-        let mut ctx = SubsystemContext::new(stats.tick_index, stats.frame_index);
+        let mut ctx = SubsystemContext::with_services(
+            stats.tick_index,
+            stats.frame_index,
+            &self.events,
+            &self.workers,
+            &self.memory,
+            &mut self.diagnostics,
+        );
         if let Err(err) = self.subsystems.init_all(&mut ctx) {
             let msg = err.to_string();
             self.diagnostics.record_error("initialize", msg.clone());
@@ -232,7 +239,14 @@ impl Engine {
     pub fn start(&mut self) -> EngineResult<()> {
         self.lifecycle.begin_start()?;
         let stats = self.engine_loop.stats();
-        let mut ctx = SubsystemContext::new(stats.tick_index, stats.frame_index);
+        let mut ctx = SubsystemContext::with_services(
+            stats.tick_index,
+            stats.frame_index,
+            &self.events,
+            &self.workers,
+            &self.memory,
+            &mut self.diagnostics,
+        );
         if let Err(err) = self.subsystems.start_all(&mut ctx) {
             let msg = err.to_string();
             self.diagnostics.record_error("start", msg.clone());
@@ -255,7 +269,14 @@ impl Engine {
         if changed {
             self.engine_loop.pause();
             let stats = self.engine_loop.stats();
-            let mut ctx = SubsystemContext::new(stats.tick_index, stats.frame_index);
+            let mut ctx = SubsystemContext::with_services(
+                stats.tick_index,
+                stats.frame_index,
+                &self.events,
+                &self.workers,
+                &self.memory,
+                &mut self.diagnostics,
+            );
             if let Err(err) = self.subsystems.pause_all(&mut ctx) {
                 self.diagnostics.record_error("pause", err.to_string());
                 return Err(err);
@@ -274,7 +295,14 @@ impl Engine {
         let changed = self.lifecycle.resume()?;
         if changed {
             let stats = self.engine_loop.stats();
-            let mut ctx = SubsystemContext::new(stats.tick_index, stats.frame_index);
+            let mut ctx = SubsystemContext::with_services(
+                stats.tick_index,
+                stats.frame_index,
+                &self.events,
+                &self.workers,
+                &self.memory,
+                &mut self.diagnostics,
+            );
             if let Err(err) = self.subsystems.resume_all(&mut ctx) {
                 self.diagnostics.record_error("resume", err.to_string());
                 return Err(err);
@@ -300,7 +328,6 @@ impl Engine {
         let report = self.engine_loop.step_frame(wall_dt);
 
         if !report.paused {
-            let diagnostics = &mut self.diagnostics;
             let spans = &mut self.span_scratch;
             spans.clear();
 
@@ -311,40 +338,60 @@ impl Engine {
                 .saturating_sub(u64::from(report.steps));
             for step_offset in 0..report.steps {
                 let tick_start = Instant::now();
-                let mut ctx = SubsystemContext::new(
+                let mut ctx = SubsystemContext::with_services(
                     base_tick + u64::from(step_offset) + 1,
                     report.frame_index,
+                    &self.events,
+                    &self.workers,
+                    &self.memory,
+                    &mut self.diagnostics,
                 );
-                let res =
-                    self.subsystems
-                        .fixed_update_all_timed(&mut ctx, report.fixed_dt, |id, ms| {
-                            diagnostics.record_subsystem_fixed_ms(id.as_str(), ms);
-                            spans.push((id, ms));
-                        });
+                let res = self.subsystems.fixed_update_all_timed(
+                    &mut ctx,
+                    report.fixed_dt,
+                    |ctx, id, ms| {
+                        if let Some(diag) = ctx.diagnostics.as_deref_mut() {
+                            diag.record_subsystem_fixed_ms(id.as_str(), ms);
+                        }
+                        spans.push((id, ms));
+                    },
+                );
                 if let Err(err) = res {
-                    diagnostics.record_error("fixed_update", err.to_string());
+                    self.diagnostics
+                        .record_error("fixed_update", err.to_string());
                     return Err(err);
                 }
                 let tick_ms = (tick_start.elapsed().as_secs_f32() * 1000.0).max(0.000_1);
-                diagnostics.record_tick_ms(tick_ms);
+                self.diagnostics.record_tick_ms(tick_ms);
             }
 
-            let mut frame_ctx =
-                SubsystemContext::new(self.engine_loop.stats().tick_index, report.frame_index);
-            let res =
-                self.subsystems
-                    .frame_update_all_timed(&mut frame_ctx, report.alpha, |id, ms| {
-                        diagnostics.record_subsystem_frame_ms(id.as_str(), ms);
-                        spans.push((id, ms));
-                    });
+            let mut frame_ctx = SubsystemContext::with_services(
+                self.engine_loop.stats().tick_index,
+                report.frame_index,
+                &self.events,
+                &self.workers,
+                &self.memory,
+                &mut self.diagnostics,
+            );
+            let res = self.subsystems.frame_update_all_timed(
+                &mut frame_ctx,
+                report.alpha,
+                |ctx, id, ms| {
+                    if let Some(diag) = ctx.diagnostics.as_deref_mut() {
+                        diag.record_subsystem_frame_ms(id.as_str(), ms);
+                    }
+                    spans.push((id, ms));
+                },
+            );
             if let Err(err) = res {
-                diagnostics.record_error("frame_update", err.to_string());
+                self.diagnostics
+                    .record_error("frame_update", err.to_string());
                 return Err(err);
             }
 
             let frame_ms = (frame_start.elapsed().as_secs_f32() * 1000.0).max(0.000_1);
-            diagnostics.record_frame_ms(frame_ms);
-            diagnostics.maybe_record_slow("frame", frame_ms, || {
+            self.diagnostics.record_frame_ms(frame_ms);
+            self.diagnostics.maybe_record_slow("frame", frame_ms, || {
                 spans
                     .iter()
                     .map(|&(id, wall_ms)| SlowSpan {
@@ -370,11 +417,23 @@ impl Engine {
         }
         self.engine_loop.stop();
         let stats = self.engine_loop.stats();
-        let mut ctx = SubsystemContext::new(stats.tick_index, stats.frame_index);
         let subsystems = &mut self.subsystems;
         let workers = &mut self.workers;
+        let events = &self.events;
+        let memory = &self.memory;
+        let diagnostics = &mut self.diagnostics;
         let res = self.lifecycle.shutdown_with(|| {
-            let sub_res = subsystems.shutdown_all(&mut ctx);
+            let sub_res = {
+                let mut ctx = SubsystemContext::with_services(
+                    stats.tick_index,
+                    stats.frame_index,
+                    events,
+                    workers,
+                    memory,
+                    diagnostics,
+                );
+                subsystems.shutdown_all(&mut ctx)
+            };
             workers.shutdown();
             sub_res
         });

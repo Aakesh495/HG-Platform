@@ -1,7 +1,8 @@
-use hg_chunk_store::sector::{SectorOptions, SectorStore};
-use hg_chunk_store::vfs::{RealVfs, SyncMode};
-use hg_chunk_store::{Key, RecordStore};
-use hg_core::{Engine, EngineConfig, EngineState, WorkerPoolConfig};
+mod subsystems;
+
+use hg_core::{
+    BudgetConfig, Engine, EngineConfig, EngineState, SubsystemBudgetLimit, WorkerPoolConfig,
+};
 use hg_ipc::{
     read_frame_timeout, sanitize_log_field, validate_confined_dir, write_frame_timeout, IpcCommand,
     IpcRequest, IpcResponse, SessionValidator, DEFAULT_IPC_TIMEOUT, DEFAULT_SERVER_READ_TIMEOUT,
@@ -11,9 +12,11 @@ use hg_logging::append_named_log_file;
 use hg_performance::{Counter, Gauge, Registry, SlowRecord, SlowRing, TimingRecorder};
 use hg_platform_core::PlatformPaths;
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+use subsystems::{ChunkStoreSubsystem, SimdComputeSubsystem, CHUNK_STORE_ID};
 
 const RUNTIME_NAME: &str = "HG Native Runtime";
 const RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -69,8 +72,6 @@ struct RuntimeServerState {
     data_dir: Option<PathBuf>,
     last_heartbeat_seq: u64,
     last_store_error: Option<String>,
-    simd: hg_simd::SimdCapabilitiesReport,
-    chunk_store: Option<SectorStore>,
     session_validator: SessionValidator,
     metrics: RuntimeMetrics,
 }
@@ -82,6 +83,14 @@ impl RuntimeServerState {
             // Invalid env token fails closed rather than silently disabling auth.
             let _ = session_validator.establish(&tok);
         }
+        let mut budgets = HashMap::new();
+        budgets.insert(
+            CHUNK_STORE_ID.as_str().to_owned(),
+            SubsystemBudgetLimit {
+                soft_limit_bytes: 32 * 1024 * 1024,
+                hard_limit_bytes: 128 * 1024 * 1024,
+            },
+        );
         let engine = Engine::builder(EngineConfig {
             name: "hg-native-runtime".to_owned(),
             ..EngineConfig::default()
@@ -93,8 +102,15 @@ impl RuntimeServerState {
                 thread_name_prefix: "hg-native-worker".to_owned(),
                 ..WorkerPoolConfig::default()
             })
-            .build()
+            .with_budget_config(BudgetConfig {
+                global_hard_limit_bytes: 256 * 1024 * 1024,
+                global_soft_ratio: 0.85,
+                subsystems: budgets,
+            })
+            .register_subsystem(ChunkStoreSubsystem::new())
         })
+        .and_then(|b| b.register_subsystem(SimdComputeSubsystem::new()))
+        .and_then(|b| b.build())
         .expect("valid default hg-core engine configuration");
         Self {
             engine,
@@ -103,8 +119,6 @@ impl RuntimeServerState {
             base_data_dir,
             last_heartbeat_seq: 0,
             last_store_error: None,
-            simd: hg_simd::detect_capabilities_report(),
-            chunk_store: None,
             session_validator,
             metrics: RuntimeMetrics::new(),
         }
@@ -135,40 +149,44 @@ impl RuntimeServerState {
         }
     }
 
+    fn simd_active_isa(&self) -> &str {
+        self.engine
+            .subsystems()
+            .get::<SimdComputeSubsystem>()
+            .map(|s| s.report().active_isa.as_str())
+            .unwrap_or("scalar")
+    }
+
+    fn simd_lanes(&self) -> usize {
+        self.engine
+            .subsystems()
+            .get::<SimdComputeSubsystem>()
+            .map(|s| s.report().f32_lanes)
+            .unwrap_or(1)
+    }
+
     fn simd_json(&self) -> serde_json::Value {
-        let supported: Vec<&str> = self.simd.supported.iter().map(|i| i.as_str()).collect();
-        json!({
-            "activeIsa": self.simd.active_isa.as_str(),
-            "hardwareIsa": self.simd.hardware_isa.as_str(),
-            "f32Lanes": self.simd.f32_lanes,
-            "supported": supported,
-        })
+        self.engine
+            .subsystems()
+            .get::<SimdComputeSubsystem>()
+            .map(|s| s.capabilities_json())
+            .unwrap_or_else(|| json!({ "activeIsa": "scalar" }))
     }
 
     fn store_stats_json(&self) -> serde_json::Value {
-        match self.chunk_store.as_ref().map(|s| s.stats()) {
-            Some(Ok(st)) => json!({
-                "ready": true,
-                "records": st.records,
-                "liveBytes": st.live_bytes,
-                "fileBytes": st.file_bytes,
-                "lastError": self.last_store_error,
-            }),
-            Some(Err(e)) => json!({
-                "ready": false,
-                "records": 0,
-                "liveBytes": 0,
-                "fileBytes": 0,
-                "lastError": e.to_string(),
-            }),
-            None => json!({
-                "ready": false,
-                "records": 0,
-                "liveBytes": 0,
-                "fileBytes": 0,
-                "lastError": self.last_store_error,
-            }),
-        }
+        self.engine
+            .subsystems()
+            .get::<ChunkStoreSubsystem>()
+            .map(|s| s.stats_json())
+            .unwrap_or_else(|| {
+                json!({
+                    "ready": false,
+                    "records": 0,
+                    "liveBytes": 0,
+                    "fileBytes": 0,
+                    "lastError": self.last_store_error,
+                })
+            })
     }
 }
 
@@ -227,8 +245,8 @@ async fn main() {
         "INFO",
         &format!(
             "{RUNTIME_NAME} v{RUNTIME_VERSION} starting (IPC v{PROTOCOL_VERSION}, SIMD={} {}L, preAuth={})",
-            state.simd.active_isa.as_str(),
-            state.simd.f32_lanes,
+            state.simd_active_isa(),
+            state.simd_lanes(),
             state.session_validator.is_established()
         ),
     );
@@ -287,11 +305,6 @@ async fn main() {
         std::process::exit(5);
     }
 
-    if let Some(store) = state.chunk_store.take() {
-        if let Err(e) = store.sync() {
-            log("ERROR", &format!("Final chunk store sync failed: {e}"));
-        }
-    }
     if let Err(e) = state.engine.shutdown() {
         log("ERROR", &format!("HG Core Engine shutdown failed: {e}"));
     }
@@ -484,81 +497,68 @@ async fn handle_connection(
                     )
                 } else {
                     let store_dir = paths.native_worlds_dir.join("hg-store-probe");
-                    let store_res = SectorStore::open(
-                        Arc::new(RealVfs::new(SyncMode::Fsync)),
-                        &store_dir,
-                        SectorOptions::default(),
-                    );
-                    match store_res {
-                        Ok(store) => {
-                            let probe_key = Key::chunk(0, 0);
-                            let probe_result = match store.read(probe_key) {
-                                Ok(Some(_)) => Ok(()),
-                                Ok(None) => store
-                                    .write(&[(probe_key, Some(b"HG_STORE_V1"))])
-                                    .and_then(|_| store.sync()),
-                                Err(e) => Err(e),
-                            };
-                            if let Err(e) = probe_result {
-                                state.metrics.errors.add(1);
-                                let msg = format!("Chunk store probe failed: {e}");
-                                state.last_store_error = Some(msg.clone());
-                                log("ERROR", &msg);
-                                (
-                                    "initialize",
-                                    IpcResponse::err(req.request_id, "STORE_PROBE_FAILED", msg),
-                                    false,
-                                )
-                            } else {
-                                state.last_store_error = None;
-                                state.chunk_store = Some(store);
-                                if state.engine.state() == EngineState::Created {
-                                    if let Err(e) = state.engine.initialize() {
-                                        state.metrics.errors.add(1);
-                                        let msg = format!("HG Core Engine init failed: {e}");
-                                        state.last_store_error = Some(msg.clone());
-                                        log("ERROR", &msg);
-                                        let _ = write_frame_timeout(
-                                            &mut stream,
-                                            &IpcResponse::err(
-                                                req.request_id,
-                                                "ENGINE_INIT_FAILED",
-                                                msg,
-                                            ),
-                                            DEFAULT_IPC_TIMEOUT,
-                                        )
-                                        .await;
-                                        continue;
-                                    }
+                    let memory = Arc::clone(state.engine.memory());
+                    let open_res = state
+                        .engine
+                        .subsystems_mut()
+                        .get_mut::<ChunkStoreSubsystem>()
+                        .ok_or_else(|| hg_core::EngineError::Failed {
+                            message: "ChunkStoreSubsystem not registered".to_owned(),
+                        })
+                        .and_then(|sub| sub.open_and_probe(&store_dir, &memory));
+                    match open_res {
+                        Ok(()) => {
+                            state.last_store_error = None;
+                            if state.engine.state() == EngineState::Created {
+                                if let Err(e) = state.engine.initialize() {
+                                    state.metrics.errors.add(1);
+                                    let msg = format!("HG Core Engine init failed: {e}");
+                                    state.last_store_error = Some(msg.clone());
+                                    log("ERROR", &msg);
+                                    let _ = write_frame_timeout(
+                                        &mut stream,
+                                        &IpcResponse::err(
+                                            req.request_id,
+                                            "ENGINE_INIT_FAILED",
+                                            msg,
+                                        ),
+                                        DEFAULT_IPC_TIMEOUT,
+                                    )
+                                    .await;
+                                    continue;
                                 }
-                                state.data_dir = Some(confined);
-                                state.profile_id = profile_id;
-                                log("INFO", "Runtime and chunk sector store initialized");
-                                (
-                                    "initialize",
-                                    IpcResponse::ok(
-                                        req.request_id,
-                                        json!({
-                                            "initialized": true,
-                                            "nativeDir": paths.native_dir,
-                                            "chunkStore": state.store_stats_json(),
-                                        }),
-                                    ),
-                                    false,
-                                )
                             }
+                            state.data_dir = Some(confined);
+                            state.profile_id = profile_id;
+                            log("INFO", "Runtime and chunk sector store initialized");
+                            (
+                                "initialize",
+                                IpcResponse::ok(
+                                    req.request_id,
+                                    json!({
+                                        "initialized": true,
+                                        "nativeDir": paths.native_dir,
+                                        "chunkStore": state.store_stats_json(),
+                                    }),
+                                ),
+                                false,
+                            )
                         }
                         Err(e) => {
                             state.metrics.errors.add(1);
-                            state.last_store_error = Some(e.to_string());
-                            log("ERROR", &format!("Chunk store init failed: {e}"));
+                            let msg = e.to_string();
+                            state.last_store_error = Some(msg.clone());
+                            if let Some(sub) = state
+                                .engine
+                                .subsystems_mut()
+                                .get_mut::<ChunkStoreSubsystem>()
+                            {
+                                sub.set_last_error(Some(msg.clone()));
+                            }
+                            log("ERROR", &format!("Chunk store init failed: {msg}"));
                             (
                                 "initialize",
-                                IpcResponse::err(
-                                    req.request_id,
-                                    "STORE_INIT_FAILED",
-                                    e.to_string(),
-                                ),
+                                IpcResponse::err(req.request_id, "STORE_INIT_FAILED", msg),
                                 false,
                             )
                         }
@@ -593,7 +593,7 @@ async fn handle_connection(
                             && state.engine.state() != EngineState::Failed,
                         "uptimeMs": started.elapsed().as_millis() as u64,
                         "lastHeartbeatSeq": state.last_heartbeat_seq,
-                        "simdIsa": state.simd.active_isa.as_str(),
+                        "simdIsa": state.simd_active_isa(),
                         "chunkStore": state.store_stats_json(),
                         "telemetry": {
                             "counters": state.metrics.registry.snapshot(),
@@ -674,8 +674,12 @@ async fn handle_connection(
                         log("ERROR", &format!("HG Core Engine pause failed: {e}"));
                     }
                 }
-                if let Some(store) = &state.chunk_store {
-                    if let Err(e) = store.sync() {
+                if let Some(sub) = state
+                    .engine
+                    .subsystems_mut()
+                    .get_mut::<ChunkStoreSubsystem>()
+                {
+                    if let Err(e) = sub.sync() {
                         let msg = format!("Chunk store sync failed on STOP: {e}");
                         state.last_store_error = Some(msg.clone());
                         state.metrics.errors.add(1);
@@ -690,14 +694,6 @@ async fn handle_connection(
                 )
             }
             IpcCommand::Shutdown => {
-                if let Some(store) = state.chunk_store.take() {
-                    if let Err(e) = store.sync() {
-                        let msg = format!("Chunk store sync failed on SHUTDOWN: {e}");
-                        state.last_store_error = Some(msg.clone());
-                        state.metrics.errors.add(1);
-                        log("ERROR", &msg);
-                    }
-                }
                 if let Err(e) = state.engine.shutdown() {
                     state.metrics.errors.add(1);
                     log("ERROR", &format!("HG Core Engine shutdown failed: {e}"));

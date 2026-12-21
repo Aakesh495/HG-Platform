@@ -369,3 +369,85 @@ fn dynamic_budget_subsystem_gauge_and_per_subsystem_timings_appear_in_snapshot()
 
     engine.shutdown().unwrap();
 }
+
+#[test]
+fn rich_subsystem_context_exposes_all_engine_services() {
+    struct ContextUser;
+    #[derive(Debug)]
+    struct ContextPing;
+
+    impl Subsystem for ContextUser {
+        fn descriptor(&self) -> SubsystemDescriptor {
+            SubsystemDescriptor {
+                id: SubsystemId::new("ctx_user"),
+                dependencies: &[],
+                update_priority: 0,
+            }
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn init(&mut self, ctx: &mut SubsystemContext<'_>) -> EngineResult<()> {
+            ctx.events.expect("events").publish(ContextPing)?;
+            let h = ctx.workers.expect("workers").try_submit(|_| 7u32)?;
+            assert_eq!(h.wait(), TaskOutcome::Completed(7));
+            ctx.memory
+                .expect("memory")
+                .try_reserve_raw(SubsystemId::new("ctx_user"), 64)?;
+            ctx.diagnostics
+                .as_deref_mut()
+                .expect("diagnostics")
+                .registry()
+                .counter("hg.test.ctx_init", &[])
+                .add(1);
+            Ok(())
+        }
+        fn shutdown(&mut self, ctx: &mut SubsystemContext<'_>) -> EngineResult<()> {
+            if let Some(mem) = ctx.memory {
+                mem.release_raw(SubsystemId::new("ctx_user"), 64);
+            }
+            Ok(())
+        }
+    }
+
+    let mut budgets = HashMap::new();
+    budgets.insert(
+        "ctx_user".to_owned(),
+        SubsystemBudgetLimit {
+            soft_limit_bytes: 128,
+            hard_limit_bytes: 256,
+        },
+    );
+
+    let mut engine = Engine::builder(EngineConfig::default())
+        .unwrap()
+        .with_worker_pool_config(WorkerPoolConfig {
+            worker_count: Some(1),
+            ..WorkerPoolConfig::default()
+        })
+        .with_budget_config(BudgetConfig {
+            global_hard_limit_bytes: 1024,
+            global_soft_ratio: 0.85,
+            subsystems: budgets,
+        })
+        .register_subsystem(ContextUser)
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let reader = engine.events().subscribe::<ContextPing>();
+    engine.initialize().unwrap();
+    assert!(reader.try_recv().is_some());
+    assert_eq!(engine.memory().report().global_used_bytes, 64);
+    assert!(engine
+        .diagnostics_snapshot()
+        .counters
+        .iter()
+        .any(|c| c.name == "hg.test.ctx_init" && c.value == 1.0));
+
+    engine.shutdown().unwrap();
+    assert_eq!(engine.memory().report().global_used_bytes, 0);
+}

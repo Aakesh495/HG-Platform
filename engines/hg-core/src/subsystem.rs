@@ -16,13 +16,16 @@ use std::any::{Any, TypeId};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
-use std::marker::PhantomData;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::diagnostics::EngineDiagnostics;
 use crate::error::{EngineError, EngineResult};
+use crate::events::EventBus;
+use crate::memory::MemoryBudgetManager;
+use crate::worker_pool::WorkerPool;
 
 /// Stable human-readable identifier for an engine subsystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -59,23 +62,52 @@ pub struct SubsystemDescriptor {
 
 /// Explicit borrowed execution context passed to subsystem lifecycle and update hooks.
 ///
-/// Later Phase 2 modules extend this struct with borrowed references to the event bus,
-/// worker pool, memory budget manager, and diagnostics without introducing global state.
+/// Services are `Some(...)` when invoked by [`Engine`](crate::Engine) and `None` in
+/// minimal standalone unit tests constructed via [`Self::new`].
 pub struct SubsystemContext<'a> {
     /// Current fixed-timestep simulation tick index.
     pub tick_index: u64,
     /// Current frame index.
     pub frame_index: u64,
-    _scope: PhantomData<&'a mut ()>,
+    /// Typed bounded event bus for publishing/subscribing without globals.
+    pub events: Option<&'a EventBus>,
+    /// Bounded multi-threaded CPU worker pool.
+    pub workers: Option<&'a WorkerPool>,
+    /// Explicit per-subsystem logical memory budget manager.
+    pub memory: Option<&'a MemoryBudgetManager>,
+    /// Engine-owned diagnostics collector and `hg_performance::Registry`.
+    pub diagnostics: Option<&'a mut EngineDiagnostics>,
 }
 
 impl<'a> SubsystemContext<'a> {
-    /// Creates a new subsystem execution context for the given tick and frame indices.
+    /// Creates a minimal context carrying only tick and frame indices.
     pub fn new(tick_index: u64, frame_index: u64) -> Self {
         Self {
             tick_index,
             frame_index,
-            _scope: PhantomData,
+            events: None,
+            workers: None,
+            memory: None,
+            diagnostics: None,
+        }
+    }
+
+    /// Creates a full context borrowing all core engine services cleanly.
+    pub fn with_services(
+        tick_index: u64,
+        frame_index: u64,
+        events: &'a EventBus,
+        workers: &'a WorkerPool,
+        memory: &'a MemoryBudgetManager,
+        diagnostics: &'a mut EngineDiagnostics,
+    ) -> Self {
+        Self {
+            tick_index,
+            frame_index,
+            events: Some(events),
+            workers: Some(workers),
+            memory: Some(memory),
+            diagnostics: Some(diagnostics),
         }
     }
 }
@@ -440,10 +472,11 @@ impl SubsystemRegistry {
         ctx: &mut SubsystemContext<'_>,
         dt: Duration,
     ) -> EngineResult<()> {
-        self.fixed_update_all_timed(ctx, dt, |_, _| {})
+        self.fixed_update_all_timed(ctx, dt, |_, _, _| {})
     }
 
-    /// Runs `fixed_update` on all started subsystems and reports per-subsystem durations (ms).
+    /// Runs `fixed_update` on all started subsystems and reports per-subsystem durations (ms)
+    /// while lending `ctx` back to the timing callback so `ctx.diagnostics` can be updated directly.
     pub fn fixed_update_all_timed<F>(
         &mut self,
         ctx: &mut SubsystemContext<'_>,
@@ -451,14 +484,14 @@ impl SubsystemRegistry {
         mut on_timing: F,
     ) -> EngineResult<()>
     where
-        F: FnMut(SubsystemId, f32),
+        F: FnMut(&mut SubsystemContext<'_>, SubsystemId, f32),
     {
         for entry in &mut self.entries {
             if entry.has_started {
                 let start = std::time::Instant::now();
                 let res = entry.instance.fixed_update(ctx, dt);
                 let ms = (start.elapsed().as_secs_f32() * 1000.0).max(0.000_1);
-                on_timing(entry.id, ms);
+                on_timing(ctx, entry.id, ms);
                 res?;
             }
         }
@@ -471,10 +504,11 @@ impl SubsystemRegistry {
         ctx: &mut SubsystemContext<'_>,
         alpha: f64,
     ) -> EngineResult<()> {
-        self.frame_update_all_timed(ctx, alpha, |_, _| {})
+        self.frame_update_all_timed(ctx, alpha, |_, _, _| {})
     }
 
-    /// Runs `frame_update` on all started subsystems and reports per-subsystem durations (ms).
+    /// Runs `frame_update` on all started subsystems and reports per-subsystem durations (ms)
+    /// while lending `ctx` back to the timing callback so `ctx.diagnostics` can be updated directly.
     pub fn frame_update_all_timed<F>(
         &mut self,
         ctx: &mut SubsystemContext<'_>,
@@ -482,14 +516,14 @@ impl SubsystemRegistry {
         mut on_timing: F,
     ) -> EngineResult<()>
     where
-        F: FnMut(SubsystemId, f32),
+        F: FnMut(&mut SubsystemContext<'_>, SubsystemId, f32),
     {
         for entry in &mut self.entries {
             if entry.has_started {
                 let start = std::time::Instant::now();
                 let res = entry.instance.frame_update(ctx, alpha);
                 let ms = (start.elapsed().as_secs_f32() * 1000.0).max(0.000_1);
-                on_timing(entry.id, ms);
+                on_timing(ctx, entry.id, ms);
                 res?;
             }
         }
