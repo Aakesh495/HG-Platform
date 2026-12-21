@@ -184,6 +184,120 @@ pub fn render_runtimes(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
         ui.add_space(8.0);
     }
 
+    // Live Native Engine Diagnostics Panel (Phase 3.3 — MIT-side JSON DTO over IPC v1)
+    card_frame(pal).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Live Native Engine Diagnostics")
+                    .size(14.5)
+                    .strong()
+                    .color(pal.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let diag_btn = secondary_button(ui, "Query Engine", Vec2::new(112.0, 26.0), pal);
+                if diag_btn.clicked() && !state.native_diagnostics_loading {
+                    trigger_refresh_native_diagnostics(state);
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        if state.native_diagnostics_loading {
+            ui.label(
+                RichText::new("Querying hg-native engine diagnostics over IPC...")
+                    .small()
+                    .color(pal.muted),
+            );
+        } else if let Some(ref err) = state.native_diagnostics_error {
+            ui.label(
+                RichText::new(format!("Diagnostics unavailable: {err}"))
+                    .small()
+                    .color(pal.danger),
+            );
+        } else if let Some(ref diag) = state.native_diagnostics {
+            let health_color = match diag.health.as_str() {
+                "Healthy" => pal.success,
+                "Degraded" => pal.warning,
+                "Unhealthy" => pal.danger,
+                _ => pal.muted,
+            };
+            ui.horizontal_wrapped(|ui| {
+                pill_badge(
+                    ui,
+                    &format!("STATE: {}", diag.engine_state),
+                    pal.card_elevated,
+                    pal.accent_secondary,
+                );
+                status_pill(ui, &diag.health, health_color, pal);
+                ui.label(
+                    RichText::new(format!(
+                        "Uptime: {:.1} s  •  Frames: {}  •  Ticks: {}  •  Dropped: {}  •  Slow: {}",
+                        diag.uptime_ms as f64 / 1000.0,
+                        diag.frame_stats.frame_index,
+                        diag.frame_stats.tick_index,
+                        diag.frame_stats.total_dropped_ticks,
+                        diag.slow_event_count
+                    ))
+                    .small()
+                    .color(pal.muted),
+                );
+            });
+            ui.add_space(4.0);
+            let used_mb = diag.memory.global_used_bytes as f64 / (1024.0 * 1024.0);
+            let peak_mb = diag.memory.global_peak_bytes as f64 / (1024.0 * 1024.0);
+            let cap_mb = diag.memory.global_hard_limit_bytes as f64 / (1024.0 * 1024.0);
+            ui.label(
+                RichText::new(format!(
+                    "Workers: {}/{} active (queue {}/{}, done {}, panicked {}, rejected {})  •  Logical Memory: {:.2}/{:.1} MiB (peak {:.2} MiB, violations {})",
+                    diag.worker_pool.active_workers,
+                    diag.worker_pool.worker_count,
+                    diag.worker_pool.queue_depth,
+                    diag.worker_pool.queue_capacity,
+                    diag.worker_pool.completed,
+                    diag.worker_pool.panicked,
+                    diag.worker_pool.rejected,
+                    used_mb,
+                    cap_mb,
+                    peak_mb,
+                    diag.memory.total_violations
+                ))
+                .small()
+                .color(pal.text),
+            );
+            if !diag.subsystems.is_empty() {
+                ui.add_space(4.0);
+                for sub in &diag.subsystems {
+                    ui.label(
+                        RichText::new(format!(
+                            "  • {}: fixed {:.3} ms  |  frame {:.3} ms",
+                            sub.id, sub.last_fixed_update_ms, sub.last_frame_update_ms
+                        ))
+                        .small()
+                        .color(pal.muted),
+                    );
+                }
+            }
+            if !diag.recent_errors.is_empty() {
+                ui.add_space(4.0);
+                for err in diag.recent_errors.iter().rev().take(5) {
+                    ui.label(
+                        RichText::new(format!("  [{}] {}", err.source, err.message))
+                            .small()
+                            .color(pal.danger),
+                    );
+                }
+            }
+        } else {
+            ui.label(
+                RichText::new("Launch HG Native Runtime and click 'Query Engine' to inspect live engine diagnostics.")
+                    .small()
+                    .color(pal.muted),
+            );
+        }
+    });
+
+    ui.add_space(8.0);
+
     // Bounded Runtime Logs Panel
     card_frame(pal).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -242,6 +356,29 @@ pub fn trigger_refresh_runtimes(state: &mut AppState) {
             message: "Runtime status refreshed.".to_string(),
             is_error: false,
         });
+    });
+    trigger_refresh_native_diagnostics(state);
+}
+
+pub fn trigger_refresh_native_diagnostics(state: &mut AppState) {
+    state.native_diagnostics_loading = true;
+    let adapter = state.native_runtime_adapter.clone();
+    let tx = state.tx.clone();
+    state.runtime.spawn(async move {
+        match adapter.fetch_engine_diagnostics().await {
+            Ok(snapshot) => {
+                let _ = tx.send(AppEvent::NativeDiagnosticsUpdated {
+                    snapshot,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(AppEvent::NativeDiagnosticsUpdated {
+                    snapshot: None,
+                    error: Some(err),
+                });
+            }
+        }
     });
 }
 

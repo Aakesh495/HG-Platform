@@ -11,6 +11,8 @@ description = "MIT-licensed platform-side IPC client adapter and Windows Job Obj
 async-trait = "0.1"
 hg-ipc = { path = "../../crates/hg-ipc" }
 hg-runtime-api = { path = "../../crates/hg-runtime-api" }
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]

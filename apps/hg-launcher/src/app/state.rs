@@ -193,6 +193,10 @@ pub enum AppEvent {
         message: String,
         is_error: bool,
     },
+    NativeDiagnosticsUpdated {
+        snapshot: Option<hg_native_client::NativeEngineDiagnosticsDto>,
+        error: Option<String>,
+    },
 }
 
 pub const EVENT_CHANNEL_CAPACITY: usize = 512;
@@ -406,10 +410,14 @@ pub struct AppState {
     pub platform_config: hg_platform_core::PlatformConfig,
     pub runtime_manager: hg_runtime_manager::RuntimeManager,
     pub java_runtime_adapter: Arc<hg_runtime_java::JavaRuntimeAdapter>,
+    pub native_runtime_adapter: Arc<hg_native_client::NativeRuntimeAdapter>,
     pub runtime_snapshots: Vec<hg_runtime_api::RuntimeSnapshot>,
     pub runtime_logs: Vec<crate::utils::LogEntry>,
     pub selected_runtime_id: String,
     pub runtime_busy: bool,
+    pub native_diagnostics: Option<hg_native_client::NativeEngineDiagnosticsDto>,
+    pub native_diagnostics_error: Option<String>,
+    pub native_diagnostics_loading: bool,
 }
 
 impl AppState {
@@ -542,6 +550,12 @@ impl AppState {
             hg_runtime_manager::RuntimeManager::new(platform_config.max_log_entries_per_runtime);
         let java_runtime_adapter =
             Arc::new(hg_runtime_java::JavaRuntimeAdapter::new(data_dir.clone()));
+        let native_override = platform_config
+            .native_runtime_exe
+            .as_deref()
+            .map(PathBuf::from);
+        let native_runtime_adapter =
+            Arc::new(hg_native_client::NativeRuntimeAdapter::new(native_override));
 
         let state = Self {
             data_dir,
@@ -683,10 +697,14 @@ impl AppState {
             platform_config,
             runtime_manager,
             java_runtime_adapter,
+            native_runtime_adapter,
             runtime_snapshots: Vec::new(),
             runtime_logs: Vec::new(),
             selected_runtime_id: "hg-native".to_string(),
             runtime_busy: false,
+            native_diagnostics: None,
+            native_diagnostics_error: None,
+            native_diagnostics_loading: false,
         };
         state.spawn_background_startup();
         Ok(state)
@@ -740,18 +758,11 @@ impl AppState {
         // 3. Register and discover HG Platform runtimes asynchronously
         let mgr = self.runtime_manager.clone();
         let java_adapter = self.java_runtime_adapter.clone();
-        let native_override = self
-            .platform_config
-            .native_runtime_exe
-            .as_deref()
-            .map(PathBuf::from);
+        let native_adapter = self.native_runtime_adapter.clone();
         let tx_rt = self.tx.clone();
         self.runtime.spawn(async move {
             mgr.register(java_adapter).await;
-            mgr.register(Arc::new(hg_native_client::NativeRuntimeAdapter::new(
-                native_override,
-            )))
-            .await;
+            mgr.register(native_adapter).await;
             let snaps = mgr.discover_all().await;
             let _ = tx_rt.send(AppEvent::RuntimesUpdated(snaps));
         });
@@ -1320,6 +1331,11 @@ impl AppState {
                 AppEvent::RuntimeActionDone { message, is_error } => {
                     self.runtime_busy = false;
                     self.notify(message, is_error);
+                }
+                AppEvent::NativeDiagnosticsUpdated { snapshot, error } => {
+                    self.native_diagnostics_loading = false;
+                    self.native_diagnostics = snapshot;
+                    self.native_diagnostics_error = error;
                 }
             }
         }

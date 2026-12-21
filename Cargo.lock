@@ -1760,6 +1760,8 @@ dependencies = [
  "async-trait",
  "hg-ipc",
  "hg-runtime-api",
+ "serde",
+ "serde_json",
  "tokio",
  "windows-sys 0.59.0",
 ]

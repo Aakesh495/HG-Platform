@@ -1,3 +1,10 @@
+pub mod diagnostics;
+
+pub use diagnostics::{
+    parse_engine_diagnostics, NativeEngineDiagnosticsDto, NativeErrorRecordDto,
+    NativeFrameStatsDto, NativeMemoryReportDto, NativeSubsystemTimingDto, NativeWorkerStatsDto,
+};
+
 use async_trait::async_trait;
 use hg_ipc::{
     build_pipe_name, generate_session_token, send_request, IpcCommand, IpcRequest,
@@ -177,6 +184,46 @@ impl NativeRuntimeAdapter {
 
     fn resolve_exe(&self) -> Option<PathBuf> {
         locate_native_executable(self.exe_override.as_deref())
+    }
+
+    /// Queries the active `hg-native.exe` process via `GetStatus` and returns a validated
+    /// MIT-side [`NativeEngineDiagnosticsDto`] (`Ok(None)` if the runtime is not running).
+    pub async fn fetch_engine_diagnostics(
+        &self,
+    ) -> Result<Option<NativeEngineDiagnosticsDto>, String> {
+        #[cfg(windows)]
+        {
+            let (pipe_name, token) = {
+                let guard = self.session.lock().await;
+                let Some(sess) = guard.as_ref() else {
+                    return Ok(None);
+                };
+                (sess.pipe_name.clone(), sess.session_token.clone())
+            };
+            let mut client = hg_ipc::windows_pipe::connect_client(&pipe_name, DEFAULT_IPC_TIMEOUT)
+                .await
+                .map_err(|e| format!("Failed to connect for diagnostics: {e}"))?;
+            let resp = send_request(
+                &mut client,
+                &IpcRequest::with_token(IpcCommand::GetStatus, &token),
+                DEFAULT_IPC_TIMEOUT,
+            )
+            .await
+            .map_err(|e| format!("Failed to query GetStatus: {e}"))?;
+            if !resp.ok {
+                return Err(resp
+                    .error_message
+                    .unwrap_or_else(|| "GetStatus rejected by runtime".to_owned()));
+            }
+            let data = resp
+                .payload
+                .ok_or_else(|| "GetStatus response contained no data payload".to_owned())?;
+            parse_engine_diagnostics(&data).map(Some)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(None)
+        }
     }
 }
 
