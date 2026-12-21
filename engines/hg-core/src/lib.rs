@@ -8,6 +8,7 @@
 //! - [`error`] — Central [`EngineError`], [`ConfigError`], and [`EngineResult`] types.
 //! - [`lifecycle`] — Deterministic [`EngineState`] transition matrix and [`EngineLifecycle`].
 //! - [`subsystem`] — Deterministic [`SubsystemRegistry`] with dependency validation and reverse teardown.
+//! - [`engine_loop`] — Allocation-free fixed-timestep [`FixedTimestepClock`] and [`EngineLoop`].
 //!
 //! ## Licensing Boundary
 //! This crate is licensed under `LGPL-3.0-or-later`. MIT-licensed launcher crates
@@ -17,6 +18,7 @@
 #![warn(missing_docs)]
 
 pub mod config;
+pub mod engine_loop;
 pub mod error;
 pub mod lifecycle;
 pub mod subsystem;
@@ -24,6 +26,12 @@ pub mod subsystem;
 pub use config::{
     EngineConfig, DEFAULT_ENGINE_NAME, DEFAULT_LIFECYCLE_HISTORY_CAPACITY, MAX_ENGINE_NAME_LEN,
     MAX_LIFECYCLE_HISTORY_CAPACITY, MIN_LIFECYCLE_HISTORY_CAPACITY,
+};
+pub use engine_loop::{
+    EngineLoop, FixedTimestepClock, FrameStats, FrameStepReport, LoopConfig, DEFAULT_FIXED_TICK_HZ,
+    DEFAULT_MAX_FRAME_DT_MS, DEFAULT_MAX_STEPS_PER_FRAME, MAX_FIXED_TICK_HZ, MAX_MAX_FRAME_DT_MS,
+    MAX_MAX_STEPS_PER_FRAME, MAX_TARGET_FRAME_HZ, MIN_FIXED_TICK_HZ, MIN_MAX_FRAME_DT_MS,
+    MIN_MAX_STEPS_PER_FRAME, MIN_TARGET_FRAME_HZ,
 };
 pub use error::{ConfigError, EngineError, EngineResult};
 pub use lifecycle::{EngineLifecycle, EngineState, LifecycleEvent};

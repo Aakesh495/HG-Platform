@@ -29,6 +29,46 @@ pub enum ConfigError {
         /// Maximum allowed capacity.
         max: usize,
     },
+    /// Fixed simulation tick frequency fell outside valid bounds.
+    #[error("fixed tick frequency {value} Hz must be within {min}..={max}")]
+    InvalidFixedTickHz {
+        /// Provided tick rate in Hz.
+        value: u32,
+        /// Minimum allowed tick rate.
+        min: u32,
+        /// Maximum allowed tick rate.
+        max: u32,
+    },
+    /// Maximum accepted wall-clock frame delta fell outside valid bounds.
+    #[error("max frame delta {value} ms must be within {min}..={max}")]
+    InvalidMaxFrameDtMs {
+        /// Provided maximum delta in milliseconds.
+        value: u32,
+        /// Minimum allowed delta in milliseconds.
+        min: u32,
+        /// Maximum allowed delta in milliseconds.
+        max: u32,
+    },
+    /// Maximum simulation catch-up steps per frame fell outside valid bounds.
+    #[error("max steps per frame {value} must be within {min}..={max}")]
+    InvalidMaxStepsPerFrame {
+        /// Provided step cap.
+        value: u32,
+        /// Minimum allowed step cap.
+        min: u32,
+        /// Maximum allowed step cap.
+        max: u32,
+    },
+    /// Optional target frame cap fell outside valid bounds.
+    #[error("target frame frequency {value} Hz must be within {min}..={max}")]
+    InvalidTargetFrameHz {
+        /// Provided frame rate cap in Hz.
+        value: u32,
+        /// Minimum allowed frame rate cap.
+        min: u32,
+        /// Maximum allowed frame rate cap.
+        max: u32,
+    },
 }
 
 /// Central error type for all `hg-core` operations.
