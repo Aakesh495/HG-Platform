@@ -1,6 +1,7 @@
 use hg_chunk_store::sector::{SectorOptions, SectorStore};
 use hg_chunk_store::vfs::{RealVfs, SyncMode};
 use hg_chunk_store::{Key, RecordStore};
+use hg_core::{Engine, EngineConfig, EngineState, WorkerPoolConfig};
 use hg_ipc::{
     read_frame_timeout, sanitize_log_field, validate_confined_dir, write_frame_timeout, IpcCommand,
     IpcRequest, IpcResponse, SessionValidator, DEFAULT_IPC_TIMEOUT, DEFAULT_SERVER_READ_TIMEOUT,
@@ -62,8 +63,7 @@ impl RuntimeMetrics {
 }
 
 struct RuntimeServerState {
-    initialized: bool,
-    running: bool,
+    engine: Engine,
     profile_id: Option<String>,
     base_data_dir: PathBuf,
     data_dir: Option<PathBuf>,
@@ -82,9 +82,22 @@ impl RuntimeServerState {
             // Invalid env token fails closed rather than silently disabling auth.
             let _ = session_validator.establish(&tok);
         }
+        let engine = Engine::builder(EngineConfig {
+            name: "hg-native-runtime".to_owned(),
+            ..EngineConfig::default()
+        })
+        .and_then(|b| {
+            b.with_worker_pool_config(WorkerPoolConfig {
+                worker_count: Some(1),
+                queue_capacity: 64,
+                thread_name_prefix: "hg-native-worker".to_owned(),
+                ..WorkerPoolConfig::default()
+            })
+            .build()
+        })
+        .expect("valid default hg-core engine configuration");
         Self {
-            initialized: false,
-            running: false,
+            engine,
             profile_id: None,
             data_dir: Some(base_data_dir.clone()),
             base_data_dir,
@@ -94,6 +107,31 @@ impl RuntimeServerState {
             chunk_store: None,
             session_validator,
             metrics: RuntimeMetrics::new(),
+        }
+    }
+
+    fn is_initialized(&self) -> bool {
+        matches!(
+            self.engine.state(),
+            EngineState::Initialized
+                | EngineState::Starting
+                | EngineState::Running
+                | EngineState::Paused
+        )
+    }
+
+    fn is_running(&self) -> bool {
+        self.engine.state() == EngineState::Running
+    }
+
+    fn legacy_state_label(&self) -> &'static str {
+        match self.engine.state() {
+            EngineState::Running => "Running",
+            EngineState::Paused => "Paused",
+            EngineState::Initialized | EngineState::Starting => "Installed",
+            EngineState::Failed => "Failed",
+            EngineState::Stopped | EngineState::ShuttingDown => "Stopped",
+            EngineState::Created | EngineState::Initializing => "Starting",
         }
     }
 
@@ -253,6 +291,9 @@ async fn main() {
         if let Err(e) = store.sync() {
             log("ERROR", &format!("Final chunk store sync failed: {e}"));
         }
+    }
+    if let Err(e) = state.engine.shutdown() {
+        log("ERROR", &format!("HG Core Engine shutdown failed: {e}"));
     }
     state.session_validator.invalidate();
     log("INFO", &format!("{RUNTIME_NAME} shut down cleanly."));
@@ -471,7 +512,25 @@ async fn handle_connection(
                             } else {
                                 state.last_store_error = None;
                                 state.chunk_store = Some(store);
-                                state.initialized = true;
+                                if state.engine.state() == EngineState::Created {
+                                    if let Err(e) = state.engine.initialize() {
+                                        state.metrics.errors.add(1);
+                                        let msg = format!("HG Core Engine init failed: {e}");
+                                        state.last_store_error = Some(msg.clone());
+                                        log("ERROR", &msg);
+                                        let _ = write_frame_timeout(
+                                            &mut stream,
+                                            &IpcResponse::err(
+                                                req.request_id,
+                                                "ENGINE_INIT_FAILED",
+                                                msg,
+                                            ),
+                                            DEFAULT_IPC_TIMEOUT,
+                                        )
+                                        .await;
+                                        continue;
+                                    }
+                                }
                                 state.data_dir = Some(confined);
                                 state.profile_id = profile_id;
                                 log("INFO", "Runtime and chunk sector store initialized");
@@ -516,8 +575,8 @@ async fn handle_connection(
                         "runtimeVersion": RUNTIME_VERSION,
                         "protocolVersion": PROTOCOL_VERSION,
                         "pid": std::process::id(),
-                        "initialized": state.initialized,
-                        "running": state.running,
+                        "initialized": state.is_initialized(),
+                        "running": state.is_running(),
                         "simd": state.simd_json(),
                         "chunkStore": state.store_stats_json(),
                     }),
@@ -529,8 +588,9 @@ async fn handle_connection(
                 IpcResponse::ok(
                     req.request_id,
                     json!({
-                        "state": if state.running { "Running" } else if state.initialized { "Installed" } else { "Starting" },
-                        "healthy": state.last_store_error.is_none(),
+                        "state": state.legacy_state_label(),
+                        "healthy": state.last_store_error.is_none()
+                            && state.engine.state() != EngineState::Failed,
                         "uptimeMs": started.elapsed().as_millis() as u64,
                         "lastHeartbeatSeq": state.last_heartbeat_seq,
                         "simdIsa": state.simd.active_isa.as_str(),
@@ -540,6 +600,7 @@ async fn handle_connection(
                             "timings": state.metrics.timings.snapshot(),
                             "slowEvents": state.metrics.slow_ring.len(),
                         },
+                        "engine": state.engine.diagnostics_snapshot(),
                     }),
                 ),
                 false,
@@ -563,7 +624,7 @@ async fn handle_connection(
                 )
             }
             IpcCommand::Start { profile_id } => {
-                if !state.initialized {
+                if !state.is_initialized() {
                     state.metrics.errors.add(1);
                     (
                         "start",
@@ -575,20 +636,44 @@ async fn handle_connection(
                         false,
                     )
                 } else {
-                    state.running = true;
-                    if profile_id.is_some() {
-                        state.profile_id = profile_id;
+                    let start_res = match state.engine.state() {
+                        EngineState::Initialized => state.engine.start(),
+                        EngineState::Paused => state.engine.resume(),
+                        EngineState::Running => Ok(()),
+                        other => Err(hg_core::EngineError::InvalidTransition {
+                            from: other,
+                            to: EngineState::Running,
+                        }),
+                    };
+                    if let Err(e) = start_res {
+                        state.metrics.errors.add(1);
+                        let msg = format!("HG Core Engine start failed: {e}");
+                        log("ERROR", &msg);
+                        (
+                            "start",
+                            IpcResponse::err(req.request_id, "ENGINE_START_FAILED", msg),
+                            false,
+                        )
+                    } else {
+                        if profile_id.is_some() {
+                            state.profile_id = profile_id;
+                        }
+                        log("INFO", "Runtime entered active state");
+                        (
+                            "start",
+                            IpcResponse::ok(req.request_id, json!({ "running": true })),
+                            false,
+                        )
                     }
-                    log("INFO", "Runtime entered active state");
-                    (
-                        "start",
-                        IpcResponse::ok(req.request_id, json!({ "running": true })),
-                        false,
-                    )
                 }
             }
             IpcCommand::Stop => {
-                state.running = false;
+                if state.engine.state() == EngineState::Running {
+                    if let Err(e) = state.engine.pause() {
+                        state.metrics.errors.add(1);
+                        log("ERROR", &format!("HG Core Engine pause failed: {e}"));
+                    }
+                }
                 if let Some(store) = &state.chunk_store {
                     if let Err(e) = store.sync() {
                         let msg = format!("Chunk store sync failed on STOP: {e}");
@@ -605,7 +690,6 @@ async fn handle_connection(
                 )
             }
             IpcCommand::Shutdown => {
-                state.running = false;
                 if let Some(store) = state.chunk_store.take() {
                     if let Err(e) = store.sync() {
                         let msg = format!("Chunk store sync failed on SHUTDOWN: {e}");
@@ -613,6 +697,10 @@ async fn handle_connection(
                         state.metrics.errors.add(1);
                         log("ERROR", &msg);
                     }
+                }
+                if let Err(e) = state.engine.shutdown() {
+                    state.metrics.errors.add(1);
+                    log("ERROR", &format!("HG Core Engine shutdown failed: {e}"));
                 }
                 state.session_validator.invalidate();
                 log("INFO", "Graceful SHUTDOWN requested");

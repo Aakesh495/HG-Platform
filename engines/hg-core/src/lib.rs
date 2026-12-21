@@ -14,6 +14,7 @@
 //! - [`resources`] — Generational [`ResourceStore`] with ref-tracking and validation hooks.
 //! - [`memory`] — Atomic per-subsystem logical [`MemoryBudgetManager`] and RAII tokens.
 //! - [`diagnostics`] — Unified [`EngineDiagnostics`] and serializable [`DiagnosticSnapshot`].
+//! - [`engine`] — High-level [`Engine`] orchestrator and [`EngineBuilder`] façade.
 //!
 //! ## Licensing Boundary
 //! This crate is licensed under `LGPL-3.0-or-later`. MIT-licensed launcher crates
@@ -24,6 +25,7 @@
 
 pub mod config;
 pub mod diagnostics;
+pub mod engine;
 pub mod engine_loop;
 pub mod error;
 pub mod events;
@@ -42,6 +44,7 @@ pub use diagnostics::{
     ErrorRecord, RollingTiming, SubsystemTimingSnapshot, DEFAULT_ERROR_RING_CAPACITY,
     DEFAULT_SLOW_THRESHOLD_MS, DEFAULT_SNAPSHOT_SLOW_LIMIT,
 };
+pub use engine::{Engine, EngineBuilder};
 pub use engine_loop::{
     EngineLoop, FixedTimestepClock, FrameStats, FrameStepReport, LoopConfig, DEFAULT_FIXED_TICK_HZ,
     DEFAULT_MAX_FRAME_DT_MS, DEFAULT_MAX_STEPS_PER_FRAME, MAX_FIXED_TICK_HZ, MAX_MAX_FRAME_DT_MS,

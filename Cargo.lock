@@ -1741,6 +1741,7 @@ name = "hg-native-bin"
 version = "0.1.0"
 dependencies = [
  "hg-chunk-store",
+ "hg-core",
  "hg-ipc",
  "hg-logging",
  "hg-performance",
