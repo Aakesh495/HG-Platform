@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, ProcessesToUpdate, RefreshKind, System};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +44,76 @@ pub struct TelemetrySampler {
     sys: System,
     last_process_refresh: Option<std::time::Instant>,
     cached_heavy: Vec<HeavyProcessInfo>,
+}
+
+/// Default capacity for the bounded live telemetry history ring buffer.
+pub const DEFAULT_TELEMETRY_HISTORY_CAPACITY: usize = 120;
+
+/// Single compact telemetry point stored in [`TelemetryHistory`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TelemetryPoint {
+    pub cpu_percent: f32,
+    pub ram_percent: f32,
+    pub ram_used_mb: u64,
+}
+
+/// Fixed-capacity ring buffer storing recent live CPU and RAM samples without unbounded growth.
+#[derive(Debug, Clone)]
+pub struct TelemetryHistory {
+    capacity: usize,
+    samples: VecDeque<TelemetryPoint>,
+}
+
+impl Default for TelemetryHistory {
+    fn default() -> Self {
+        Self::new(DEFAULT_TELEMETRY_HISTORY_CAPACITY)
+    }
+}
+
+impl TelemetryHistory {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(4);
+        Self {
+            capacity: cap,
+            samples: VecDeque::with_capacity(cap),
+        }
+    }
+
+    pub fn push(&mut self, cpu_percent: f32, ram_used_mb: u64, ram_total_mb: u64) {
+        if self.samples.len() >= self.capacity {
+            self.samples.pop_front();
+        }
+        let ram_percent = if ram_total_mb > 0 {
+            ((ram_used_mb as f64 / ram_total_mb as f64) * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+        self.samples.push_back(TelemetryPoint {
+            cpu_percent: cpu_percent.clamp(0.0, 100.0),
+            ram_percent,
+            ram_used_mb,
+        });
+    }
+
+    pub fn samples(&self) -> &VecDeque<TelemetryPoint> {
+        &self.samples
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
 }
 
 const PROCESS_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -417,5 +488,22 @@ mod tests {
         let t_first = sampler.last_process_refresh.expect("refresh timestamp set");
         let _s2 = sampler.sample(true);
         assert_eq!(sampler.last_process_refresh, Some(t_first));
+    }
+
+    #[test]
+    fn telemetry_history_enforces_capacity_and_clamps_percentages() {
+        let mut hist = TelemetryHistory::new(4);
+        assert_eq!(hist.capacity(), 4);
+        for i in 0..7 {
+            hist.push(i as f32 * 25.0, i * 1024, 4096);
+        }
+        assert_eq!(hist.len(), 4);
+        let vals: Vec<f32> = hist.samples().iter().map(|p| p.cpu_percent).collect();
+        assert_eq!(vals, vec![75.0, 100.0, 100.0, 100.0]);
+        let ram_vals: Vec<f32> = hist.samples().iter().map(|p| p.ram_percent).collect();
+        assert_eq!(ram_vals, vec![75.0, 100.0, 100.0, 100.0]);
+
+        hist.push(10.0, 500, 0); // zero total must not divide by zero / NaN
+        assert_eq!(hist.samples().back().unwrap().ram_percent, 0.0);
     }
 }

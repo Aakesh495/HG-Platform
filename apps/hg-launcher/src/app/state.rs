@@ -328,6 +328,7 @@ pub struct AppState {
     pub live_cpu_percent: f32,
     pub live_ram_used_mb: u64,
     pub live_ram_total_mb: u64,
+    pub telemetry_history: hg_hardware::TelemetryHistory,
     pub heavy_processes: Vec<HeavyProcessInfo>,
     pub heavy_processes_loading: bool,
     pub last_telemetry_sample: Option<Instant>,
@@ -635,6 +636,7 @@ impl AppState {
             live_cpu_percent: 0.0,
             live_ram_used_mb: total_ram_mb.saturating_sub(avail_ram_mb),
             live_ram_total_mb: total_ram_mb,
+            telemetry_history: hg_hardware::TelemetryHistory::default(),
             heavy_processes: Vec::new(),
             heavy_processes_loading: false,
             last_telemetry_sample: None,
@@ -1192,6 +1194,8 @@ impl AppState {
                     self.live_cpu_percent = cpu_percent;
                     self.live_ram_used_mb = ram_used_mb;
                     self.live_ram_total_mb = ram_total_mb;
+                    self.telemetry_history
+                        .push(cpu_percent, ram_used_mb, ram_total_mb);
                     self.hardware.available_ram_mb = available_ram_mb;
                     self.heavy_processes = heavy_processes;
                     self.heavy_processes_loading = false;

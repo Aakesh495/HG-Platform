@@ -4,9 +4,12 @@ use crate::core::{
     set_windows_gpu_preference, undo_options_preset, CORE_PERF_CATALOG, EXTENDED_PERF_CATALOG,
 };
 use crate::mod_manager::install_modrinth_project;
-use crate::ui::components::{primary_button, secondary_button, stat_card, status_pill};
+use crate::ui::components::{
+    metric_badge, primary_button, secondary_button, stat_card, status_pill,
+};
 use crate::ui::theme::{card_frame, page_header, pill_badge, HgPalette};
 use egui::{Color32, Pos2, Rect, RichText, Stroke, Ui, Vec2};
+use hg_platform_core::MetricKind;
 use std::path::Path;
 
 fn fmt_ms_opt(v: Option<f64>) -> String {
@@ -205,7 +208,13 @@ pub fn render_performance(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                             .color(pal.danger),
                     );
                 }
+            });
 
+            ui.add_space(8.0);
+            render_telemetry_history_card(ui, state, pal);
+            ui.add_space(8.0);
+
+            card_frame(pal).show(ui, |ui| {
                 let crash_findings: Vec<_> = state
                     .doctor_findings
                     .iter()
@@ -651,4 +660,98 @@ fn render_perf_mod_row(
         });
     });
     ui.add_space(3.0);
+}
+
+fn render_telemetry_history_card(ui: &mut Ui, state: &AppState, pal: &HgPalette) {
+    card_frame(pal).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Live Telemetry History ({} / {} samples)",
+                    state.telemetry_history.len(),
+                    state.telemetry_history.capacity()
+                ))
+                .size(14.5)
+                .strong()
+                .color(pal.text),
+            );
+            metric_badge(ui, MetricKind::Measured, pal);
+        });
+        ui.add_space(6.0);
+
+        let samples = state.telemetry_history.samples();
+        ui.columns(2, |cols| {
+            let cpu_vals: Vec<f32> = samples.iter().map(|s| s.cpu_percent).collect();
+            let ram_vals: Vec<f32> = samples.iter().map(|s| s.ram_percent).collect();
+            paint_sparkline(&mut cols[0], "CPU Usage %", &cpu_vals, pal.accent, pal);
+            paint_sparkline(&mut cols[1], "RAM Usage %", &ram_vals, pal.info, pal);
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Sensor Availability:")
+                    .small()
+                    .strong()
+                    .color(pal.muted),
+            );
+            ui.label(RichText::new("CPU/RAM").small().color(pal.text));
+            metric_badge(ui, MetricKind::Measured, pal);
+            ui.label(
+                RichText::new("Live GPU % / Temps / 3rd-Party FPS")
+                    .small()
+                    .color(pal.muted),
+            );
+            metric_badge(ui, MetricKind::Unsupported, pal);
+        });
+    });
+}
+
+fn paint_sparkline(ui: &mut Ui, label: &str, values: &[f32], color: Color32, pal: &HgPalette) {
+    let latest = values.last().copied().unwrap_or(0.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).small().color(pal.muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("{latest:.1}%"))
+                    .small()
+                    .strong()
+                    .color(color),
+            );
+        });
+    });
+    let width = ui.available_width().max(120.0);
+    let height = 56.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6.0, pal.panel);
+    painter.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, pal.border));
+
+    if values.len() < 2 {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Waiting for telemetry samples...",
+            egui::FontId::proportional(11.0),
+            pal.muted,
+        );
+        return;
+    }
+
+    let pad = 6.0;
+    let inner_w = (rect.width() - pad * 2.0).max(1.0);
+    let inner_h = (rect.height() - pad * 2.0).max(1.0);
+    let step = inner_w / (values.len() - 1) as f32;
+    let pts: Vec<Pos2> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let norm = (*v / 100.0).clamp(0.0, 1.0);
+            Pos2::new(
+                rect.left() + pad + i as f32 * step,
+                rect.bottom() - pad - norm * inner_h,
+            )
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, color)));
 }
