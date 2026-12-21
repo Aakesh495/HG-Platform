@@ -4,6 +4,7 @@ use crate::ui::components::{
     danger_button, empty_state_card, primary_button, secondary_button, status_pill,
 };
 use crate::ui::dashboard::{trigger_install, trigger_launch};
+use crate::ui::library::render_windows_games;
 use crate::ui::multiplayer::render_multiplayer;
 use crate::ui::theme::{card_frame, page_header, pill_badge, HgPalette};
 use crate::ui::worlds::render_worlds;
@@ -33,12 +34,13 @@ pub fn render_profiles(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
         });
     });
 
-    // Sub-navigation pills: Profiles | Worlds | Multiplayer
+    // Sub-navigation pills: Profiles | Worlds | Multiplayer | Windows Games
     ui.horizontal(|ui| {
         for (idx, lbl) in [
             (0, format!("Profiles ({})", state.installations.len())),
             (1, format!("Worlds ({})", state.worlds.len())),
             (2, format!("Multiplayer ({})", state.servers.len())),
+            (3, format!("Windows Games ({})", state.games.len())),
         ] {
             let active = state.library_subtab == idx;
             let btn = egui::Button::new(RichText::new(lbl).size(12.5).strong().color(if active {
@@ -66,6 +68,10 @@ pub fn render_profiles(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
         }
         2 => {
             render_multiplayer(ui, state, pal);
+            return;
+        }
+        3 => {
+            render_windows_games(ui, state, pal);
             return;
         }
         _ => {}

@@ -3,6 +3,7 @@ pub mod components;
 pub mod dashboard;
 pub mod doctor;
 pub mod downloads;
+pub mod library;
 pub mod modpacks;
 pub mod modrinth_store;
 pub mod mods;

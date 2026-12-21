@@ -760,4 +760,97 @@ impl LauncherDatabase {
         conn.execute("DELETE FROM skin_search_history", [])?;
         Ok(())
     }
+
+    // --- Unified Windows Game Library (Phase 4.2) ---
+    pub fn list_games(&self) -> Result<Vec<hg_platform_core::GameEntryDto>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, source, install_dir, exe_path, launch_args, working_dir,
+                    icon_path, last_played_at, playtime_secs, status, created_at, updated_at
+             FROM games ORDER BY title COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let source_s: String = r.get(2)?;
+            let status_s: String = r.get(10)?;
+            Ok(hg_platform_core::GameEntryDto {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                source: hg_platform_core::GameSource::from_db_str(&source_s),
+                install_dir: r.get(3)?,
+                exe_path: r.get(4)?,
+                launch_args: r.get(5)?,
+                working_dir: r.get(6)?,
+                icon_path: r.get(7)?,
+                last_played_at: r.get(8)?,
+                playtime_secs: r.get::<_, i64>(9)?.max(0) as u64,
+                status: hg_platform_core::GameEntryStatus::from_db_str(&status_s),
+                created_at: r.get(11)?,
+                updated_at: r.get(12)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn upsert_game(&self, game: &hg_platform_core::GameEntryDto) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO games (
+                id, title, source, install_dir, exe_path, launch_args, working_dir,
+                icon_path, last_played_at, playtime_secs, status, created_at, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(exe_path) DO UPDATE SET
+                title = excluded.title,
+                install_dir = excluded.install_dir,
+                launch_args = excluded.launch_args,
+                working_dir = excluded.working_dir,
+                icon_path = excluded.icon_path,
+                status = excluded.status,
+                updated_at = excluded.updated_at",
+            params![
+                game.id,
+                game.title,
+                game.source.as_str(),
+                game.install_dir,
+                game.exe_path,
+                game.launch_args,
+                game.working_dir,
+                game.icon_path,
+                game.last_played_at,
+                game.playtime_secs as i64,
+                game.status.as_str(),
+                game.created_at,
+                game.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_game_status(
+        &self,
+        id: &str,
+        status: hg_platform_core::GameEntryStatus,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE games SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status.as_str(), unix_millis_now(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_game_launch(&self, id: &str) -> Result<()> {
+        let now = unix_millis_now();
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE games SET last_played_at = ?1, updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_game(&self, id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM games WHERE id = ?1", params![id])?;
+        Ok(())
+    }
 }

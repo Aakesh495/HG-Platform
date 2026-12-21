@@ -197,6 +197,11 @@ pub enum AppEvent {
         snapshot: Option<hg_native_client::NativeEngineDiagnosticsDto>,
         error: Option<String>,
     },
+    GamesUpdated(Vec<hg_platform_core::GameEntryDto>),
+    GamesScanDone {
+        added: usize,
+        error: Option<String>,
+    },
 }
 
 pub const EVENT_CHANNEL_CAPACITY: usize = 512;
@@ -418,6 +423,11 @@ pub struct AppState {
     pub native_diagnostics: Option<hg_native_client::NativeEngineDiagnosticsDto>,
     pub native_diagnostics_error: Option<String>,
     pub native_diagnostics_loading: bool,
+
+    // Unified Windows Game Library (Phase 4.2)
+    pub games: Vec<hg_platform_core::GameEntryDto>,
+    pub games_scanning: bool,
+    pub games_error: Option<String>,
 }
 
 impl AppState {
@@ -557,6 +567,7 @@ impl AppState {
         let native_runtime_adapter =
             Arc::new(hg_native_client::NativeRuntimeAdapter::new(native_override));
 
+        let games = db.list_games().unwrap_or_default();
         let state = Self {
             data_dir,
             db,
@@ -705,6 +716,9 @@ impl AppState {
             native_diagnostics: None,
             native_diagnostics_error: None,
             native_diagnostics_loading: false,
+            games,
+            games_scanning: false,
+            games_error: None,
         };
         state.spawn_background_startup();
         Ok(state)
@@ -895,6 +909,9 @@ impl AppState {
         }
         if let Ok(n) = self.db.list_notifications() {
             self.notifications = n;
+        }
+        if let Ok(g) = self.db.list_games() {
+            self.games = g;
         }
         if self.java_runtimes.is_empty() {
             self.rescan_java_async();
@@ -1336,6 +1353,24 @@ impl AppState {
                     self.native_diagnostics_loading = false;
                     self.native_diagnostics = snapshot;
                     self.native_diagnostics_error = error;
+                }
+                AppEvent::GamesUpdated(list) => {
+                    self.games = list;
+                }
+                AppEvent::GamesScanDone { added, error } => {
+                    self.games_scanning = false;
+                    self.games_error = error.clone();
+                    if let Ok(g) = self.db.list_games() {
+                        self.games = g;
+                    }
+                    if let Some(e) = error {
+                        self.notify(format!("Game scan failed: {e}"), true);
+                    } else {
+                        self.notify(
+                            format!("Game scan complete: {added} game(s) added/updated."),
+                            false,
+                        );
+                    }
                 }
             }
         }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 3;
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 4;
 
 /// Creates a WAL-consistent verified backup of `db_path` using SQLite's online backup API.
 pub fn backup_existing_database(db_path: &Path) -> Result<Option<PathBuf>> {
@@ -251,6 +251,22 @@ pub fn apply_schema_migrations(conn: &Connection) -> Result<()> {
           measurement_kind TEXT NOT NULL,
           payload_json TEXT NOT NULL,
           created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS games (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          source TEXT NOT NULL,
+          install_dir TEXT NOT NULL,
+          exe_path TEXT NOT NULL UNIQUE,
+          launch_args TEXT NOT NULL DEFAULT '',
+          working_dir TEXT,
+          icon_path TEXT,
+          last_played_at INTEGER,
+          playtime_secs INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'ready',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
         );
         "#,
         )?;
