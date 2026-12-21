@@ -104,6 +104,9 @@ pub fn render_modpacks(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                     let game_dir = std::path::PathBuf::from(&inst.game_dir);
                     let backups_dir = state.data_dir.join("backups").join(&inst.id);
                     let label = inst.base_version.clone();
+                    let db = state.db.clone();
+                    let inst_id = inst.id.clone();
+                    let inst_name = inst.name.clone();
                     let tx = state.tx.clone();
                     state.notify("Creating backup snapshot...", false);
                     state.runtime.spawn(async move {
@@ -118,6 +121,20 @@ pub fn render_modpacks(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                         .await
                         {
                             Ok(Ok(path)) => {
+                                let size_bytes =
+                                    std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                                let _ = db.insert_backup_entry(
+                                    &crate::database::models::BackupEntry {
+                                        id: uuid::Uuid::new_v4().to_string(),
+                                        kind: "instance".to_owned(),
+                                        target_id: inst_id,
+                                        target_name: inst_name,
+                                        backup_path: path.to_string_lossy().into_owned(),
+                                        size_bytes,
+                                        created_at: hg_logging::unix_millis_now(),
+                                        notes: Some("manual snapshot".to_owned()),
+                                    },
+                                );
                                 let _ = tx.send(AppEvent::Toast(
                                     format!(
                                         "Backup saved: {}",
@@ -142,6 +159,44 @@ pub fn render_modpacks(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                             }
                         }
                     });
+                }
+
+                if ui.button("Restore Backup...").clicked() {
+                    if let Some(zip_path) = rfd::FileDialog::new()
+                        .add_filter("ZIP Backup", &["zip"])
+                        .pick_file()
+                    {
+                        let target_dir = std::path::PathBuf::from(&inst.game_dir);
+                        let tx = state.tx.clone();
+                        state.notify("Restoring backup safely...", false);
+                        state.runtime.spawn(async move {
+                            match tokio::task::spawn_blocking(move || {
+                                crate::mod_manager::restore_backup_archive(&zip_path, &target_dir)
+                            })
+                            .await
+                            {
+                                Ok(Ok(n)) => {
+                                    let _ = tx.send(AppEvent::Toast(
+                                        format!("Restored {n} files safely!"),
+                                        false,
+                                    ));
+                                    let _ = tx.send(AppEvent::RefreshAll);
+                                }
+                                Ok(Err(e)) => {
+                                    let _ = tx.send(AppEvent::Toast(
+                                        format!("Restore failed (original kept intact): {e}"),
+                                        true,
+                                    ));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(AppEvent::Toast(
+                                        format!("Restore task panicked: {e}"),
+                                        true,
+                                    ));
+                                }
+                            }
+                        });
+                    }
                 }
             });
         } else {

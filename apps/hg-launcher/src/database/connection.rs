@@ -853,4 +853,133 @@ impl LauncherDatabase {
         conn.execute("DELETE FROM games WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    // --- Mod Profiles & Backup Index (Phase 4.3) ---
+    pub fn list_mod_profiles(
+        &self,
+        installation_id: &str,
+    ) -> Result<Vec<crate::mod_manager::ModProfile>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, installation_id, name, created_at, updated_at
+             FROM mod_profiles WHERE installation_id = ?1 ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![installation_id], |r| {
+            Ok(crate::mod_manager::ModProfile {
+                id: r.get(0)?,
+                installation_id: r.get(1)?,
+                name: r.get(2)?,
+                created_at: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn save_mod_profile_with_entries(
+        &self,
+        profile: &crate::mod_manager::ModProfile,
+        entries: &[crate::mod_manager::ModProfileEntry],
+    ) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO mod_profiles (id, installation_id, name, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at",
+            params![
+                profile.id,
+                profile.installation_id,
+                profile.name,
+                profile.created_at,
+                profile.updated_at,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM mod_profile_entries WHERE profile_id = ?1",
+            params![profile.id],
+        )?;
+        for e in entries {
+            tx.execute(
+                "INSERT INTO mod_profile_entries (profile_id, file_name, enabled) VALUES (?1,?2,?3)",
+                params![profile.id, e.file_name, if e.enabled { 1 } else { 0 }],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_mod_profile_entries(
+        &self,
+        profile_id: &str,
+    ) -> Result<Vec<crate::mod_manager::ModProfileEntry>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT file_name, enabled FROM mod_profile_entries
+             WHERE profile_id = ?1 ORDER BY file_name ASC",
+        )?;
+        let rows = stmt.query_map(params![profile_id], |r| {
+            Ok(crate::mod_manager::ModProfileEntry {
+                file_name: r.get(0)?,
+                enabled: r.get::<_, i64>(1)? != 0,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn delete_mod_profile(&self, profile_id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM mod_profiles WHERE id = ?1",
+            params![profile_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_backup_entry(&self, entry: &BackupEntry) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO backups (
+                id, kind, target_id, target_name, backup_path, size_bytes, created_at, notes
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                entry.id,
+                entry.kind,
+                entry.target_id,
+                entry.target_name,
+                entry.backup_path,
+                entry.size_bytes as i64,
+                entry.created_at,
+                entry.notes,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_backup_entries_for_target(&self, target_id: &str) -> Result<Vec<BackupEntry>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, target_id, target_name, backup_path, size_bytes, created_at, notes
+             FROM backups WHERE target_id = ?1 ORDER BY created_at DESC LIMIT 50",
+        )?;
+        let rows = stmt.query_map(params![target_id], |r| {
+            Ok(BackupEntry {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                target_id: r.get(2)?,
+                target_name: r.get(3)?,
+                backup_path: r.get(4)?,
+                size_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                created_at: r.get(6)?,
+                notes: r.get(7)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn delete_backup_entry(&self, id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM backups WHERE id = ?1", params![id])?;
+        Ok(())
+    }
 }

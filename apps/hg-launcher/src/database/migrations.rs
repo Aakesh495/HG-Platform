@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 3;
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 5;
 
 /// Creates a WAL-consistent verified backup of `db_path` using SQLite's online backup API.
 pub fn backup_existing_database(db_path: &Path) -> Result<Option<PathBuf>> {
@@ -267,6 +267,23 @@ pub fn apply_schema_migrations(conn: &Connection) -> Result<()> {
           status TEXT NOT NULL DEFAULT 'ready',
           created_at INTEGER NOT NULL,
           updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS mod_profiles (
+          id TEXT PRIMARY KEY,
+          installation_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          FOREIGN KEY(installation_id) REFERENCES installations(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS mod_profile_entries (
+          profile_id TEXT NOT NULL,
+          file_name TEXT NOT NULL,
+          enabled INTEGER NOT NULL,
+          PRIMARY KEY (profile_id, file_name),
+          FOREIGN KEY(profile_id) REFERENCES mod_profiles(id) ON DELETE CASCADE
         );
         "#,
         )?;
