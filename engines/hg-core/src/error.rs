@@ -192,6 +192,52 @@ pub enum EngineError {
         /// OS error message.
         message: String,
     },
+    /// Presented resource handle is invalid, expired, or from a prior generation.
+    #[error("invalid or stale resource handle (slot {slot}, generation {generation})")]
+    InvalidResourceHandle {
+        /// Slot index carried by the handle.
+        slot: u32,
+        /// Generation carried by the handle.
+        generation: u32,
+    },
+    /// Resource store has reached its configured entry limit.
+    #[error("resource store for '{subsystem}' is full (capacity {capacity})")]
+    ResourceCapacityExceeded {
+        /// Owning subsystem identifier.
+        subsystem: SubsystemId,
+        /// Maximum allowed live entries.
+        capacity: usize,
+    },
+    /// Attempted to register a resource with a logical key that already exists.
+    #[error("duplicate resource key '{key}' in subsystem '{subsystem}'")]
+    DuplicateResourceKey {
+        /// Owning subsystem identifier.
+        subsystem: SubsystemId,
+        /// Conflicting logical key.
+        key: String,
+    },
+    /// Resource failed validation via a [`ResourceValidator`](crate::ResourceValidator).
+    #[error("resource validation failed for '{key}': {message}")]
+    ResourceValidationFailed {
+        /// Logical key (or empty string if unnamed).
+        key: String,
+        /// Validation error message.
+        message: String,
+    },
+    /// Attempted to remove a resource while active references still pin it.
+    #[error("resource '{key}' is still in use (ref_count = {ref_count})")]
+    ResourceInUse {
+        /// Logical key (or empty string if unnamed).
+        key: String,
+        /// Current active reference count.
+        ref_count: u32,
+    },
+    /// Resource lifecycle state does not allow the requested operation.
+    #[error("invalid resource state for operation: {message}")]
+    InvalidResourceState {
+        /// Diagnostic description.
+        message: String,
+    },
     /// General engine failure with a diagnostic message.
     #[error("engine failure: {message}")]
     Failed {
