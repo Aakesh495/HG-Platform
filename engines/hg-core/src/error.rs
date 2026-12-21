@@ -154,6 +154,21 @@ pub enum EngineError {
         /// All collected shutdown error messages.
         errors: Vec<String>,
     },
+    /// A subscriber queue rejected an event because it is at capacity under `RejectNewest`.
+    #[error("event queue is full (capacity {capacity})")]
+    EventQueueFull {
+        /// Configured bounded capacity per subscriber.
+        capacity: usize,
+    },
+    /// Attempted to register an event channel configuration with zero capacity.
+    #[error("event channel capacity must be at least 1")]
+    InvalidEventCapacity,
+    /// Attempted to register an event type whose channel already exists.
+    #[error("event type '{type_name}' is already registered on the event bus")]
+    EventTypeAlreadyRegistered {
+        /// Rust type name of the conflicting event.
+        type_name: &'static str,
+    },
     /// General engine failure with a diagnostic message.
     #[error("engine failure: {message}")]
     Failed {

@@ -9,6 +9,7 @@
 //! - [`lifecycle`] — Deterministic [`EngineState`] transition matrix and [`EngineLifecycle`].
 //! - [`subsystem`] — Deterministic [`SubsystemRegistry`] with dependency validation and reverse teardown.
 //! - [`engine_loop`] — Allocation-free fixed-timestep [`FixedTimestepClock`] and [`EngineLoop`].
+//! - [`events`] — Typed, bounded, pull-based publish/subscribe [`EventBus`].
 //!
 //! ## Licensing Boundary
 //! This crate is licensed under `LGPL-3.0-or-later`. MIT-licensed launcher crates
@@ -20,6 +21,7 @@
 pub mod config;
 pub mod engine_loop;
 pub mod error;
+pub mod events;
 pub mod lifecycle;
 pub mod subsystem;
 
@@ -34,6 +36,10 @@ pub use engine_loop::{
     MIN_MAX_STEPS_PER_FRAME, MIN_TARGET_FRAME_HZ,
 };
 pub use error::{ConfigError, EngineError, EngineResult};
+pub use events::{
+    EngineEvent, EventBus, EventBusStats, EventReader, OverflowPolicy, PublishReport,
+    SubscriptionId, DEFAULT_EVENT_CHANNEL_CAPACITY,
+};
 pub use lifecycle::{EngineLifecycle, EngineState, LifecycleEvent};
 pub use subsystem::{
     Subsystem, SubsystemContext, SubsystemDescriptor, SubsystemId, SubsystemRegistry,
