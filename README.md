@@ -1,49 +1,61 @@
-# HG-Launcher
+# HG Platform
 
-**HG-Launcher** — *Developed & Crafted by HATTODI*
+**HG Platform** is a modular, Rust-based Windows gaming platform developed by **HATTODI**, pairing a lightweight `MIT`-licensed desktop launcher (**HG Launcher**) with an isolated `LGPL-3.0-or-later` native engine runtime (**HG Native Runtime** / `hg-core`) communicating over authenticated local Windows Named Pipe IPC v1.
 
-**HG-Launcher** is a modern, lightweight, hardware-aware Minecraft: Java Edition launcher for Windows 11 (64-bit), developed by **HATTODI**.
+> © 2026 HATTODI. See `LICENSES/` for license details.
 
-© 2026 HATTODI. All Rights Reserved.
+---
 
-## Key Features & Modules
+## Workspace Architecture
 
-- **Accounts & Security** ([accounts.ts](electron/core/accounts.ts), [security.ts](electron/core/security.ts)):
-  - Local Offline Profiles (`OfflinePlayer:<username>` UUID v3) clearly labeled `OFFLINE PROFILE`.
-  - Official Microsoft OAuth 2.0 Device Code -> Xbox Live -> XSTS -> Minecraft Services -> Entitlements -> Profile with Windows DPAPI (`safeStorage`) token encryption.
-  - Zip-slip path traversal protection, symlink rejection, and max extraction limits (`extractZipSafely`).
-- **Instance & Version Manager** ([minecraftManager.ts](electron/core/minecraftManager.ts), [downloader.ts](electron/core/downloader.ts)):
-  - Mojang Piston Meta v2 downloads, concurrent + HTTP `Range` resumable & cancellable downloads, SHA-1/SHA-512 verification, `.minecraft` auto-import, integrity check & repair.
-  - Clone, rename, backup, export (`.zip`), and import instances with isolated game directories.
-- **Modding & HG Modpack Studio** ([modding.ts](electron/core/modding.ts), [modpacks.ts](electron/core/modpacks.ts)):
-  - Supports **Vanilla, Fabric, Quilt, Forge, and NeoForge**.
-  - Debounced (300 ms) cached Modrinth v2 browser, project details modal (description, gallery, license, release/beta/alpha channels), recursive dependency resolution, update checking, and hardware-checked performance mod catalog (`Sodium`, `Embeddium`, `Lithium`, `FerriteCore`, `ImmediatelyFast`, `Entity Culling`, `ModernFix`, `Dynamic FPS`, `Krypton`, `More Culling`, `Clumps`, `Iris`).
-  - `.mrpack` import/export, mod pinning, version diffing, automatic pre-update backups, and rollback.
-- **HG World Manager** ([worlds.ts](electron/core/worlds.ts)):
-  - Pure-Node binary NBT `level.dat` parser, world size & last-played inspection, ZIP backup/restore/import/export, and `level.dat` / `.mca` corruption detection.
-- **HG Game Doctor & Safe Mode** ([gameDoctor.ts](electron/core/gameDoctor.ts)):
-  - Evidence-based analyzer for `crash-reports/*.txt`, `logs/latest.log`, Java version mismatches, `OutOfMemoryError`, Mixin conflicts, missing dependencies, shader/GL errors, and corrupted JARs.
-  - Non-destructive Safe Mode isolating mods/shaders to `.disabled` with one-click restore.
-- **HG Smart Optimizer, Windows Tuning & Performance Lab** ([performance.ts](electron/core/performance.ts)):
-  - 5 reversible presets (`Maximum FPS`, `Balanced Performance`, `Visual Quality`, `Integrated GPU Mode`, `Custom`), G1GC / optional Aikar / Java 21+ Generational ZGC presets, `AlwaysPreTouch` / `LargePages`, `options.txt` undo/backup.
-  - Memory channel detection (`Win32_PhysicalMemory`), consent-based Windows DirectX GPU preference (`UserGpuPreferences`), process priority, reversible power plan switching, heavy background process viewer, JVM microbenchmarks, SVG frame-time graph, and auto-tuning.
-- **Multiplayer** ([multiplayer.ts](electron/core/multiplayer.ts)):
-  - Live TCP Server List Ping (SLP) + SRV DNS lookup, MOTD renderer, favicons, mod-mismatch warnings (`modinfo`/`forgeData`), and automatic pause while Minecraft is running.
+| Layer | Crates | License | Responsibility |
+|---|---|---|---|
+| Desktop Shell | `apps/hg-launcher` | `MIT` | `egui`/`eframe` UI, SQLite persistence, Minecraft Java launching, mod/skin management, diagnostics UI |
+| Platform Core | `crates/hg-platform-core`, `crates/hg-security`, `crates/hg-logging`, `crates/hg-network`, `crates/hg-hardware` | `MIT` | Paths, atomic config, DPAPI/AES-GCM crypto, secret redaction, rotated logging, networking, hardware discovery |
+| IPC & Supervision | `crates/hg-ipc`, `crates/hg-runtime-api`, `crates/hg-runtime-manager` | `MIT` | Authenticated Named Pipe IPC v1, runtime state validation, process supervision |
+| Runtime Adapters | `runtimes/hg-runtime-java`, `runtimes/hg-native-client` | `MIT` | Minecraft Java launch adapter (Vanilla/Fabric/Quilt/Forge/NeoForge), native IPC client & JSON diagnostics DTO |
+| Native Runtime Host | `runtimes/hg-native-bin` (`hg-native.exe`) | `LGPL-3.0-or-later` | Out-of-process native runtime hosting `hg-core::Engine`, `ChunkStoreSubsystem`, and `SimdComputeSubsystem` |
+| Engine Foundations | `engines/hg-core`, `engines/hg-performance`, `engines/hg-chunk-store`, `engines/hg-simd` | `LGPL-3.0-or-later` | Safe (`#![forbid(unsafe_code)]`) core engine, telemetry registry/timing/slow ring, crash-safe sector store, portable SIMD unpacker |
 
-## Build, Test & Package Commands (Windows 11 x64)
+The `MIT` launcher never links against `LGPL-3.0-or-later` engine crates. All cross-boundary communication uses length-framed, token-authenticated `hg-ipc` v1 messages.
+
+---
+
+## Key Features (Implemented)
+
+- **Accounts & Security:** Offline & Microsoft profiles, DPAPI/AES-GCM token protection, path traversal & zip-bomb guards, log secret redaction.
+- **Minecraft Java Management:** Isolated instances, Vanilla/Fabric/Quilt/Forge/NeoForge support, Modrinth v2 browser, CurseForge search (user API key required), safe `.mrpack` import/export, atomic bounded backup snapshots, skin manager, Game Doctor, and bounded multiplayer server pings.
+- **Core Engine (`hg-core`):** Validated config, lifecycle state machine, deterministic Kahn subsystem registry, fixed-timestep loop, bounded pull-based event bus, bounded worker pool with panic isolation, generational resource store, atomic logical memory budgets, and rolling diagnostics.
+- **Live Native Diagnostics:** `hg-native.exe` exposes bounded `DiagnosticSnapshot` JSON under `GetStatus.engine`, rendered safely inside `hg-launcher`'s Runtimes view via a decoupled MIT-side DTO.
+- **Verified CI:** Formatting, `cargo check`, `clippy -D warnings`, workspace unit/integration tests, release build, Rust `1.89.0` MSRV, `cargo-audit`, and `cargo-deny`.
+
+---
+
+## Build, Test & Verify (Windows 11 x64, MSRV Rust 1.89.0)
 
 ```powershell
-# Install dependencies
-npm install
+# Check formatting
+cargo fmt --all -- --check
 
-# Compile TypeScript & esbuild renderer bundle
-npm run build
+# Check & lint (warnings denied)
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 
-# Run automated unit & integration tests (13/13 passing)
-npm run build:test
+# Run tests
+cargo test --workspace
 
-# Build HG-Launcher.exe (unpacked + portable) and HG-Launcher-Setup.exe (NSIS)
-npm run package:win
+# Build release binaries
+cargo build --workspace --release
+
+# Run release core engine performance baseline
+cargo run -p hg-core --release --example perf_baseline
+
+# Verify MIT / LGPL boundary (must return empty)
+cargo tree -p hg-launcher -e normal | Select-String -Pattern 'hg-core|hg-performance|hg-simd|hg-chunk-store'
 ```
 
-See [docs/SECURITY-AND-SIGNING.md](docs/SECURITY-AND-SIGNING.md) for Windows Authenticode SHA-256 signing setup (`scripts/sign-binaries.mjs`), publisher verification diagnostics, and SmartScreen notes.
+## Documentation
+
+- Phase 2 Architecture & Audit: `docs/architecture/phase-2/`
+- Phase 3 Product Roadmap & Reports: `docs/architecture/phase-3/`
+- Legacy prototype (archived, read-only): `legacy-electron/`

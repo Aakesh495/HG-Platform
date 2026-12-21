@@ -1,13 +1,69 @@
 use crate::app::{AppEvent, AppState, ConfirmAction};
 use crate::database::models::ServerEntry;
-use crate::minecraft::ping_minecraft_server;
+use crate::minecraft::{ping_minecraft_server, ServerStatusResult};
 use crate::ui::components::{
     danger_button, empty_state_card, primary_button, secondary_button, status_pill,
 };
 use crate::ui::theme::{card_frame, HgPalette};
 use egui::{RichText, Ui, Vec2};
 use hg_logging::unix_millis_now;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
+
+const MAX_CONCURRENT_SERVER_PINGS: usize = 4;
+const SERVER_PING_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn ping_semaphore() -> Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_SERVER_PINGS)))
+        .clone()
+}
+
+fn spawn_bounded_ping(state: &AppState, srv: ServerEntry) {
+    let tx = state.tx.clone();
+    let sem = ping_semaphore();
+    state.runtime.spawn(async move {
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
+        let id = srv.id.clone();
+        let addr = srv.address.clone();
+        let port = srv.port;
+        let res = tokio::time::timeout(
+            SERVER_PING_TIMEOUT,
+            tokio::task::spawn_blocking(move || ping_minecraft_server(&id, &addr, port)),
+        )
+        .await;
+        let status = match res {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => ServerStatusResult {
+                server_id: srv.id,
+                online: false,
+                latency_ms: None,
+                motd_text: String::new(),
+                players_online: None,
+                players_max: None,
+                version_name: String::new(),
+                protocol_version: None,
+                error: Some(format!("Ping task failed: {e}")),
+            },
+            Err(_) => ServerStatusResult {
+                server_id: srv.id,
+                online: false,
+                latency_ms: None,
+                motd_text: String::new(),
+                players_online: None,
+                players_max: None,
+                version_name: String::new(),
+                protocol_version: None,
+                error: Some("Server ping timed out (10s)".to_owned()),
+            },
+        };
+        let _ = tx.send(AppEvent::ServerPinged(status));
+    });
+}
 
 pub fn render_multiplayer(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
     card_frame(pal).show(ui, |ui| {
@@ -60,11 +116,7 @@ pub fn render_multiplayer(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
 
             if secondary_button(ui, "Ping All", Vec2::new(90.0, 30.0), pal).clicked() {
                 for s in state.servers.clone() {
-                    let tx = state.tx.clone();
-                    std::thread::spawn(move || {
-                        let res = ping_minecraft_server(&s.id, &s.address, s.port);
-                        let _ = tx.send(AppEvent::ServerPinged(res));
-                    });
+                    spawn_bounded_ping(state, s);
                 }
             }
         });
@@ -147,14 +199,7 @@ pub fn render_multiplayer(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                                 });
                             }
                             if secondary_button(ui, "Ping", Vec2::new(72.0, 30.0), pal).clicked() {
-                                let tx = state.tx.clone();
-                                let id = s.id.clone();
-                                let addr = s.address.clone();
-                                let port = s.port;
-                                std::thread::spawn(move || {
-                                    let res = ping_minecraft_server(&id, &addr, port);
-                                    let _ = tx.send(AppEvent::ServerPinged(res));
-                                });
+                                spawn_bounded_ping(state, s.clone());
                             }
                         });
                     });

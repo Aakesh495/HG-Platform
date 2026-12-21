@@ -10,8 +10,8 @@ pub use compatibility::{
 };
 pub use curseforge::{search_curseforge, CurseForgeHit};
 pub use installer::{
-    import_mrpack, install_modrinth_project, scan_mod_jar_security, toggle_mod_file,
-    uninstall_mod_file,
+    create_backup_snapshot, export_mrpack, import_mrpack, install_modrinth_project,
+    scan_mod_jar_security, toggle_mod_file, uninstall_mod_file,
 };
 pub use modrinth::{
     fetch_project_details, fetch_project_versions, search_modrinth, search_modrinth_with_category,
