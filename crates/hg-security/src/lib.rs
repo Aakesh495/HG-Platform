@@ -1,3 +1,14 @@
+pub mod manifest;
+
+pub use manifest::{
+    build_signed_message, parse_strict_semver, verify_artifact_bytes, verify_artifact_file,
+    verify_signed_manifest, ManifestError, ReleaseArtifact, ReleaseManifest, SignatureAlgorithm,
+    SignedReleaseEnvelope, TrustedKeyRing, TrustedPublicKey, VerificationPolicy,
+    ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN, MANIFEST_SIGNATURE_DOMAIN,
+    MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_ARTIFACTS, MAX_MANIFEST_ENVELOPE_BYTES,
+    RELEASE_MANIFEST_SCHEMA_VERSION,
+};
+
 use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
