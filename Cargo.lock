@@ -1796,6 +1796,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hg-physics"
+version = "0.1.0"
+dependencies = [
+ "hg-core",
+ "hg-entity",
+ "hg-performance",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "hg-platform-core"
 version = "0.1.0"
 dependencies = [

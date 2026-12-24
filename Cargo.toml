@@ -18,6 +18,7 @@ members = [
     "engines/hg-performance",
     "engines/hg-core",
     "engines/hg-entity",
+    "engines/hg-physics",
 ]
 
 [workspace.package]

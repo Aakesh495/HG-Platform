@@ -1,0 +1,18 @@
+[package]
+name = "hg-physics"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+authors.workspace = true
+description = "HG Physics Engine — safe, deterministic rigid-body, collision, and query runtime for HG Platform"
+
+[dependencies]
+hg-core = { path = "../hg-core" }
+hg-performance = { path = "../hg-performance" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hg-entity = { path = "../hg-entity" }
+serde_json.workspace = true
