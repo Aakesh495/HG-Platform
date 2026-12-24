@@ -94,6 +94,7 @@ impl RuntimeServerState {
         for id in [
             hg_resource::RESOURCE_ENGINE_SUBSYSTEM_ID,
             hg_audio::AUDIO_ENGINE_SUBSYSTEM_ID,
+            hg_networking::NETWORKING_ENGINE_SUBSYSTEM_ID,
             hg_physics::PHYSICS_ENGINE_SUBSYSTEM_ID,
             hg_world::WORLD_ENGINE_SUBSYSTEM_ID,
             hg_entity::ENTITY_ENGINE_SUBSYSTEM_ID,
@@ -124,6 +125,9 @@ impl RuntimeServerState {
         entity_sub.set_world_hook(Box::new(world.entity_hook(entity_sub.world().world_id())));
         let world_sub = hg_world::WorldEngineSubsystem::new(world);
         let graphics_sub = hg_graphics::GraphicsEngineSubsystem::headless();
+        let networking_sub =
+            hg_networking::NetworkingEngineSubsystem::new(hg_networking::NetworkConfig::default())
+                .expect("valid default networking subsystem");
 
         let engine = Engine::builder(EngineConfig {
             name: "hg-native-runtime".to_owned(),
@@ -149,6 +153,7 @@ impl RuntimeServerState {
         .and_then(|b| b.register_subsystem(world_sub))
         .and_then(|b| b.register_subsystem(entity_sub))
         .and_then(|b| b.register_subsystem(audio_sub))
+        .and_then(|b| b.register_subsystem(networking_sub))
         .and_then(|b| b.register_subsystem(graphics_sub))
         .and_then(|b| b.build())
         .expect("valid default hg-core engine configuration");

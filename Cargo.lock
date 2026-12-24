@@ -1858,6 +1858,7 @@ dependencies = [
  "hg-graphics",
  "hg-ipc",
  "hg-logging",
+ "hg-networking",
  "hg-performance",
  "hg-physics",
  "hg-platform-core",
@@ -1891,6 +1892,27 @@ dependencies = [
  "hg-security",
  "reqwest",
  "serde",
+ "tokio",
+]
+
+[[package]]
+name = "hg-networking"
+version = "0.1.0"
+dependencies = [
+ "hg-core",
+ "hg-entity",
+ "hg-performance",
+ "hg-physics",
+ "hg-resource",
+ "hg-world",
+ "quinn",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror 2.0.21",
  "tokio",
 ]
 

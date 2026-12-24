@@ -23,6 +23,7 @@ members = [
     "engines/hg-world",
     "engines/hg-resource",
     "engines/hg-audio",
+    "engines/hg-networking",
 ]
 
 [workspace.package]

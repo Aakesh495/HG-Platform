@@ -1,0 +1,32 @@
+[package]
+name = "hg-networking"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+authors.workspace = true
+description = "HG Networking Engine — versioned framing, bounded async TCP/UDP/QUIC transports, auth, delivery semantics, sync primitives, and diagnostics for HG Platform"
+
+[features]
+default = []
+quinn-quic = ["dep:quinn", "dep:rustls", "dep:rustls-pki-types"]
+
+[dependencies]
+hg-core = { path = "../hg-core" }
+hg-entity = { path = "../hg-entity" }
+hg-performance = { path = "../hg-performance" }
+hg-physics = { path = "../hg-physics" }
+hg-resource = { path = "../hg-resource" }
+hg-world = { path = "../hg-world" }
+quinn = { version = "0.11", optional = true, default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+ring.workspace = true
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "1", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2.6"
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-util"] }
