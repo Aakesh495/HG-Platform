@@ -95,6 +95,7 @@ impl RuntimeServerState {
             hg_resource::RESOURCE_ENGINE_SUBSYSTEM_ID,
             hg_audio::AUDIO_ENGINE_SUBSYSTEM_ID,
             hg_networking::NETWORKING_ENGINE_SUBSYSTEM_ID,
+            hg_mod_engine::MOD_ENGINE_SUBSYSTEM_ID,
             hg_physics::PHYSICS_ENGINE_SUBSYSTEM_ID,
             hg_world::WORLD_ENGINE_SUBSYSTEM_ID,
             hg_entity::ENTITY_ENGINE_SUBSYSTEM_ID,
@@ -128,6 +129,9 @@ impl RuntimeServerState {
         let networking_sub =
             hg_networking::NetworkingEngineSubsystem::new(hg_networking::NetworkConfig::default())
                 .expect("valid default networking subsystem");
+        let mod_sub =
+            hg_mod_engine::ModEngineSubsystem::new(hg_mod_engine::ModEngineConfig::default())
+                .expect("valid default mod engine subsystem");
 
         let engine = Engine::builder(EngineConfig {
             name: "hg-native-runtime".to_owned(),
@@ -154,6 +158,7 @@ impl RuntimeServerState {
         .and_then(|b| b.register_subsystem(entity_sub))
         .and_then(|b| b.register_subsystem(audio_sub))
         .and_then(|b| b.register_subsystem(networking_sub))
+        .and_then(|b| b.register_subsystem(mod_sub))
         .and_then(|b| b.register_subsystem(graphics_sub))
         .and_then(|b| b.build())
         .expect("valid default hg-core engine configuration");

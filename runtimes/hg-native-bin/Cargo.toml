@@ -19,6 +19,7 @@ hg-entity = { path = "../../engines/hg-entity" }
 hg-graphics = { path = "../../engines/hg-graphics" }
 hg-ipc = { path = "../../crates/hg-ipc" }
 hg-logging = { path = "../../crates/hg-logging" }
+hg-mod-engine = { path = "../../engines/hg-mod-engine" }
 hg-networking = { path = "../../engines/hg-networking" }
 hg-performance = { path = "../../engines/hg-performance" }
 hg-physics = { path = "../../engines/hg-physics" }

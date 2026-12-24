@@ -382,3 +382,62 @@ fn mounts_inside_hg_core_with_graphics_world_physics_and_entity() {
 
     engine.shutdown().unwrap();
 }
+
+#[test]
+fn ownership_protection_access_check_and_owner_cleanup() {
+    let mut reg = ResourceRegistry::new(None, hg_resource::DEFAULT_CACHE_BUDGET_BYTES).unwrap();
+    let core_id = reg
+        .register_protected_asset("core/engine_shader.wgsl", ResourceKind::ShaderSource)
+        .unwrap();
+    assert!(reg.is_protected(core_id));
+    assert_eq!(reg.owner_of(core_id), None);
+    // Mod cannot overwrite or remove a protected core resource.
+    assert!(matches!(
+        reg.register_owned_asset(
+            "alpha",
+            "core/engine_shader.wgsl",
+            ResourceKind::ShaderSource,
+            false
+        ),
+        Err(ResourceError::ProtectedResource(_))
+    ));
+    assert!(matches!(
+        reg.remove_owned("alpha", core_id),
+        Err(ResourceError::ProtectedResource(_))
+    ));
+    // Core resource remains readable via check_access.
+    assert!(reg.check_access(Some("alpha"), core_id).is_ok());
+
+    // Owned mod assets enforce isolation between mods and clean up atomically.
+    let h_a = reg
+        .insert_owned_memory(
+            "alpha",
+            "mods/alpha/data.bin",
+            ResourceKind::Binary,
+            vec![1u8, 2, 3],
+            3,
+            "abc".to_owned(),
+        )
+        .unwrap();
+    let a_id = h_a.asset_id();
+    assert_eq!(reg.owner_of(a_id), Some("alpha"));
+    assert!(reg.check_access(Some("alpha"), a_id).is_ok());
+    assert!(reg.check_access(None, a_id).is_ok()); // host allowed
+    assert!(matches!(
+        reg.check_access(Some("beta"), a_id),
+        Err(ResourceError::OwnershipViolation { .. })
+    ));
+    assert!(matches!(
+        reg.remove_owned("beta", a_id),
+        Err(ResourceError::OwnershipViolation { .. })
+    ));
+    // Pin blocks atomic owner removal until released.
+    reg.acquire(a_id).unwrap();
+    assert!(matches!(
+        reg.remove_by_owner("alpha"),
+        Err(ResourceError::ResourcePinned { .. })
+    ));
+    reg.release(a_id).unwrap();
+    assert_eq!(reg.remove_by_owner("alpha").unwrap(), 1);
+    assert!(reg.assets_owned_by("alpha").is_empty());
+}

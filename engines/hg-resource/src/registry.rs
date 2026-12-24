@@ -26,6 +26,8 @@ struct ResourceSlot {
     payload: Option<DecodedPayload>,
     type_id: Option<TypeId>,
     last_error: Option<String>,
+    owner: Option<String>,
+    protected: bool,
 }
 
 /// Centralized HG Resource Registry managing identity, typed handles, pinning, LRU cache,
@@ -103,10 +105,59 @@ impl ResourceRegistry {
         logical_path: &str,
         kind: ResourceKind,
     ) -> ResourceResult<AssetId> {
+        self.register_asset_internal(logical_path, kind, None, false)
+    }
+
+    /// Registers a protected core asset that cannot be overwritten or removed by ordinary mods.
+    pub fn register_protected_asset(
+        &mut self,
+        logical_path: &str,
+        kind: ResourceKind,
+    ) -> ResourceResult<AssetId> {
+        self.register_asset_internal(logical_path, kind, None, true)
+    }
+
+    /// Registers a namespaced asset owned by `owner` (e.g., a mod identifier).
+    ///
+    /// Rejects overwriting an already registered or protected resource.
+    pub fn register_owned_asset(
+        &mut self,
+        owner: &str,
+        logical_path: &str,
+        kind: ResourceKind,
+        protected: bool,
+    ) -> ResourceResult<AssetId> {
+        if owner.trim().is_empty() {
+            return Err(ResourceError::InvalidConfig(
+                "asset owner identifier must not be empty".to_owned(),
+            ));
+        }
+        self.register_asset_internal(logical_path, kind, Some(owner.to_owned()), protected)
+    }
+
+    fn register_asset_internal(
+        &mut self,
+        logical_path: &str,
+        kind: ResourceKind,
+        owner: Option<String>,
+        protected: bool,
+    ) -> ResourceResult<AssetId> {
         self.ensure_active()?;
         let normalized = normalize_logical_path(logical_path)?;
         let id = AssetId::from_logical_key(&normalized)?;
-        if self.by_id.contains_key(&id) {
+        if let Some(&existing_idx) = self.by_id.get(&id) {
+            let existing = &self.slots[existing_idx as usize];
+            if existing.protected && owner.is_some() {
+                return Err(ResourceError::ProtectedResource(id));
+            }
+            if let Some(ref req_owner) = owner {
+                if existing.owner.as_deref() != Some(req_owner.as_str()) {
+                    return Err(ResourceError::OwnershipViolation {
+                        asset_id: id,
+                        requester: req_owner.clone(),
+                    });
+                }
+            }
             return Err(ResourceError::AlreadyRegistered(id));
         }
         let slot_idx = if let Some(idx) = self.free_list.pop_front() {
@@ -120,6 +171,8 @@ impl ResourceRegistry {
             slot.payload = None;
             slot.type_id = None;
             slot.last_error = None;
+            slot.owner = owner;
+            slot.protected = protected;
             idx
         } else {
             let idx = self.slots.len() as u32;
@@ -135,6 +188,8 @@ impl ResourceRegistry {
                 payload: None,
                 type_id: None,
                 last_error: None,
+                owner,
+                protected,
             });
             idx
         };
@@ -433,6 +488,8 @@ impl ResourceRegistry {
         slot.payload = None;
         slot.type_id = None;
         slot.state = AssetLoadState::Unloaded;
+        slot.owner = None;
+        slot.protected = false;
         if let Some(next_gen) = slot.generation.checked_add(1) {
             slot.generation = next_gen;
             self.free_list.push_back(slot_idx);
@@ -440,6 +497,141 @@ impl ResourceRegistry {
             slot.retired = true;
         }
         Ok(())
+    }
+
+    /// Inserts an already-constructed typed resource directly in memory owned by `owner`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_owned_memory<T: Send + Sync + 'static>(
+        &mut self,
+        owner: &str,
+        logical_path: &str,
+        kind: ResourceKind,
+        value: T,
+        cpu_bytes: u64,
+        content_hash: String,
+    ) -> ResourceResult<AssetHandle<T>> {
+        if owner.trim().is_empty() {
+            return Err(ResourceError::InvalidConfig(
+                "asset owner identifier must not be empty".to_owned(),
+            ));
+        }
+        let normalized = normalize_logical_path(logical_path)?;
+        let id = AssetId::from_logical_key(&normalized)?;
+        let existed = self.by_id.contains_key(&id);
+        if existed {
+            let slot = self.slot(id)?;
+            if slot.protected {
+                return Err(ResourceError::ProtectedResource(id));
+            }
+            if slot.owner.as_deref() != Some(owner) {
+                return Err(ResourceError::OwnershipViolation {
+                    asset_id: id,
+                    requester: owner.to_owned(),
+                });
+            }
+        } else {
+            self.register_owned_asset(owner, &normalized, kind, false)?;
+        }
+        let payload = DecodedPayload {
+            data: Box::new(value),
+            type_name: std::any::type_name::<T>(),
+            cpu_bytes,
+            content_hash,
+            format_version: 1,
+        };
+        match self.commit_decoded::<T>(id, payload, existed) {
+            Ok(h) => Ok(h),
+            Err(e) => {
+                // Roll back freshly registered slot on failed commit.
+                if !existed {
+                    let _ = self.remove(id);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Returns the owner identifier recorded for `id`, if any.
+    pub fn owner_of(&self, id: AssetId) -> Option<&str> {
+        let &idx = self.by_id.get(&id)?;
+        self.slots[idx as usize].owner.as_deref()
+    }
+
+    /// Returns `true` if `id` is marked as a protected core resource.
+    pub fn is_protected(&self, id: AssetId) -> bool {
+        self.by_id
+            .get(&id)
+            .map(|&idx| self.slots[idx as usize].protected)
+            .unwrap_or(false)
+    }
+
+    /// Lists all registered [`AssetId`]s owned by `owner` in deterministic sorted order.
+    pub fn assets_owned_by(&self, owner: &str) -> Vec<AssetId> {
+        let mut ids: Vec<AssetId> = self
+            .by_id
+            .iter()
+            .filter_map(|(&id, &idx)| {
+                (self.slots[idx as usize].owner.as_deref() == Some(owner)).then_some(id)
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Validates whether `requester` (`None` = host/engine) is permitted to access `id`.
+    ///
+    /// Core/unowned assets are readable by all; owned assets are restricted to their owner
+    /// (unless accessed by the host with `requester = None`).
+    pub fn check_access(&self, requester: Option<&str>, id: AssetId) -> ResourceResult<()> {
+        let slot = self.slot(id)?;
+        if let (Some(req), Some(owner)) = (requester, slot.owner.as_deref()) {
+            if req != owner {
+                return Err(ResourceError::OwnershipViolation {
+                    asset_id: id,
+                    requester: req.to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes an asset owned by `owner`, refusing protected or foreign-owned resources.
+    pub fn remove_owned(&mut self, owner: &str, id: AssetId) -> ResourceResult<()> {
+        self.ensure_active()?;
+        let slot = self.slot(id)?;
+        if slot.protected {
+            return Err(ResourceError::ProtectedResource(id));
+        }
+        if slot.owner.as_deref() != Some(owner) {
+            return Err(ResourceError::OwnershipViolation {
+                asset_id: id,
+                requester: owner.to_owned(),
+            });
+        }
+        self.remove(id)
+    }
+
+    /// Removes all assets owned by `owner` atomically (fails before mutating if any is pinned
+    /// or protected). Returns the number of removed registrations.
+    pub fn remove_by_owner(&mut self, owner: &str) -> ResourceResult<usize> {
+        self.ensure_active()?;
+        let ids = self.assets_owned_by(owner);
+        for &id in &ids {
+            let slot = self.slot(id)?;
+            if slot.protected {
+                return Err(ResourceError::ProtectedResource(id));
+            }
+            if slot.ref_count > 0 {
+                return Err(ResourceError::ResourcePinned {
+                    asset_id: id,
+                    ref_count: slot.ref_count,
+                });
+            }
+        }
+        for &id in &ids {
+            self.remove(id)?;
+        }
+        Ok(ids.len())
     }
 
     /// Returns immutable access to the dependency graph.

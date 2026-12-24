@@ -116,6 +116,19 @@ pub enum ResourceError {
     #[error("Resource load cancelled for {0}")]
     Cancelled(AssetId),
 
+    /// Attempted to modify or overwrite a protected core resource without authorization.
+    #[error("Resource {0} is protected and cannot be modified")]
+    ProtectedResource(AssetId),
+
+    /// Attempted to access, overwrite, or remove a resource owned by another namespace/mod.
+    #[error("Ownership violation for resource {asset_id} (requester '{requester}')")]
+    OwnershipViolation {
+        /// Asset identifier.
+        asset_id: AssetId,
+        /// Requesting owner identifier.
+        requester: String,
+    },
+
     /// Resource engine has already shut down.
     #[error("Resource engine is shut down")]
     ShutDown,
