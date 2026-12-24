@@ -26,6 +26,7 @@ members = [
     "engines/hg-networking",
     "engines/hg-mod-engine",
     "engines/hg-scripting-engine",
+    "engines/hg-gameplay-engine",
 ]
 
 [workspace.package]

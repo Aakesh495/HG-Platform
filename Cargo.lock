@@ -1749,6 +1749,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "hg-gameplay-engine"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hg-core",
+ "hg-entity",
+ "hg-mod-engine",
+ "hg-networking",
+ "hg-performance",
+ "hg-physics",
+ "hg-resource",
+ "hg-scripting-engine",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "hg-graphics"
 version = "0.1.0"
 dependencies = [
@@ -1875,6 +1896,7 @@ dependencies = [
  "hg-chunk-store",
  "hg-core",
  "hg-entity",
+ "hg-gameplay-engine",
  "hg-graphics",
  "hg-ipc",
  "hg-logging",

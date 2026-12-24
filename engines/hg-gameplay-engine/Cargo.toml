@@ -1,0 +1,29 @@
+[package]
+name = "hg-gameplay-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+authors.workspace = true
+description = "HG Gameplay Engine — generic, deterministic, capability-aware gameplay orchestration for HG Platform"
+
+[dependencies]
+hex.workspace = true
+hg-core = { path = "../hg-core" }
+hg-entity = { path = "../hg-entity" }
+hg-mod-engine = { path = "../hg-mod-engine", default-features = false }
+hg-networking = { path = "../hg-networking" }
+hg-performance = { path = "../hg-performance" }
+hg-physics = { path = "../hg-physics" }
+hg-resource = { path = "../hg-resource" }
+hg-scripting-engine = { path = "../hg-scripting-engine", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+hg-mod-engine = { path = "../hg-mod-engine", features = ["wasm-runtime"] }
+hg-scripting-engine = { path = "../hg-scripting-engine", features = ["wasm-runtime"] }
+tempfile = "3"

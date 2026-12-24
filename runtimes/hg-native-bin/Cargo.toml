@@ -16,6 +16,7 @@ hg-audio = { path = "../../engines/hg-audio" }
 hg-chunk-store = { path = "../../engines/hg-chunk-store" }
 hg-core = { path = "../../engines/hg-core" }
 hg-entity = { path = "../../engines/hg-entity" }
+hg-gameplay-engine = { path = "../../engines/hg-gameplay-engine" }
 hg-graphics = { path = "../../engines/hg-graphics" }
 hg-ipc = { path = "../../crates/hg-ipc" }
 hg-logging = { path = "../../crates/hg-logging" }

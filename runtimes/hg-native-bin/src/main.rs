@@ -97,6 +97,7 @@ impl RuntimeServerState {
             hg_networking::NETWORKING_ENGINE_SUBSYSTEM_ID,
             hg_mod_engine::MOD_ENGINE_SUBSYSTEM_ID,
             hg_scripting_engine::SCRIPTING_ENGINE_SUBSYSTEM_ID,
+            hg_gameplay_engine::GAMEPLAY_ENGINE_SUBSYSTEM_ID,
             hg_physics::PHYSICS_ENGINE_SUBSYSTEM_ID,
             hg_world::WORLD_ENGINE_SUBSYSTEM_ID,
             hg_entity::ENTITY_ENGINE_SUBSYSTEM_ID,
@@ -143,6 +144,10 @@ impl RuntimeServerState {
                 mod_sub.mod_engine(),
             )
             .expect("valid default scripting engine subsystem");
+        let gameplay_sub = hg_gameplay_engine::GameplayEngineSubsystem::new(
+            hg_gameplay_engine::GameplayEngineConfig::default(),
+        )
+        .expect("valid default gameplay engine subsystem");
 
         let engine = Engine::builder(EngineConfig {
             name: "hg-native-runtime".to_owned(),
@@ -171,6 +176,7 @@ impl RuntimeServerState {
         .and_then(|b| b.register_subsystem(networking_sub))
         .and_then(|b| b.register_subsystem(mod_sub))
         .and_then(|b| b.register_subsystem(script_sub))
+        .and_then(|b| b.register_subsystem(gameplay_sub))
         .and_then(|b| b.register_subsystem(graphics_sub))
         .and_then(|b| b.build())
         .expect("valid default hg-core engine configuration");

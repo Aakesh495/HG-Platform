@@ -1,4 +1,4 @@
-# HG Platform — Source Provenance Ledger (Updated Phase 11)
+# HG Platform — Source Provenance Ledger (Updated Phase 12)
 
 | Workspace Member | Origin | Upstream Path / Commit | Integration Type | License |
 |---|---|---|---|---|
@@ -26,6 +26,7 @@
 | `engines/hg-networking` | Phase 9 (HG Platform) | — | Original | `LGPL-3.0-or-later` |
 | `engines/hg-mod-engine` | Phase 10 + 10.1 hardening (HG Platform) | — | Original | `LGPL-3.0-or-later` |
 | `engines/hg-scripting-engine` | Phase 11 (HG Platform) | — | Original | `LGPL-3.0-or-later` |
+| `engines/hg-gameplay-engine` | Phase 12 (HG Platform) | — | Original | `LGPL-3.0-or-later` |
 | `runtimes/hg-native-bin` | Phase 1.1 split host binary (`hg-native.exe`) | — | Combined Work | **`LGPL-3.0-or-later`** |
 
 > **Note:** `apps/hg-launcher` and `runtimes/hg-native-client` remain strictly `MIT` and do **not** link any `LGPL-3.0-or-later` crate (verified via `cargo tree -e normal`). `engines/*` crates do **not** depend on `crates/*`.

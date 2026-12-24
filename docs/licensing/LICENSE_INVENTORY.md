@@ -1,6 +1,6 @@
-# HG Platform — License Inventory (Updated Phase 11)
+# HG Platform — License Inventory (Updated Phase 12)
 
-## Workspace License Matrix (25 Members)
+## Workspace License Matrix (26 Members)
 
 Verified directly from `cargo metadata --format-version 1 --locked`:
 
@@ -11,7 +11,7 @@ Verified directly from `cargo metadata --format-version 1 --locked`:
 | **HG Java Runtime Adapter** | `runtimes/hg-runtime-java` | `2021` | `MIT` | Original HG code |
 | **HG Native Client Adapter** | `runtimes/hg-native-client` | `2021` | `MIT` | IPC client + Windows Job Object supervisor only; **zero** `engines/*` dependencies |
 | **HG Engine Foundations (Adapted)** | `engines/hg-simd`, `engines/hg-chunk-store`, `engines/hg-performance` | `2024` / `2024` / `2021` | `LGPL-3.0-or-later` | Selectively adapted from Horizon commit `c2fa48c53ba54f2202b08cdba0fbcaf7ced29711` |
-| **HG Engine Subsystems (Phases 2–11)** | `engines/hg-core`, `hg-entity`, `hg-physics`, `hg-graphics`, `hg-world`, `hg-resource`, `hg-audio`, `hg-networking`, `hg-mod-engine`, `hg-scripting-engine` | `2021` | `LGPL-3.0-or-later` | Original HG engine crates (`#![forbid(unsafe_code)]`) |
+| **HG Engine Subsystems (Phases 2–12)** | `engines/hg-core`, `hg-entity`, `hg-physics`, `hg-graphics`, `hg-world`, `hg-resource`, `hg-audio`, `hg-networking`, `hg-mod-engine`, `hg-scripting-engine`, `hg-gameplay-engine` | `2021` | `LGPL-3.0-or-later` | Original HG engine crates (`#![forbid(unsafe_code)]`) |
 | **HG Native Runtime Binary** | `runtimes/hg-native-bin` (`hg-native.exe`) | `2021` | **`LGPL-3.0-or-later`** | Standalone process linking the `LGPL-3.0-or-later` engine crates |
 
 ## Direct & Key Transitive Third-Party Crates (Verified via `cargo metadata`)
