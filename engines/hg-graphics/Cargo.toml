@@ -7,11 +7,23 @@ license = "LGPL-3.0-or-later"
 authors.workspace = true
 description = "HG Graphics Engine — backend-agnostic rendering pipeline, debug wireframe, and headless backend for HG Platform"
 
+[features]
+default = []
+wgpu-backend = ["dep:wgpu", "dep:winit", "dep:bytemuck", "dep:pollster"]
+
 [dependencies]
+bytemuck = { version = "1.25", features = ["derive"], optional = true }
 hg-core = { path = "../hg-core" }
 hg-performance = { path = "../hg-performance" }
+pollster = { version = "0.4", optional = true }
 serde.workspace = true
 thiserror.workspace = true
+wgpu = { version = "22.1", optional = true }
+winit = { version = "0.30", optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[[example]]
+name = "minecraft_voxel_slice"
+required-features = ["wgpu-backend"]

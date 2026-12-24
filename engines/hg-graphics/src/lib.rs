@@ -12,6 +12,17 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod voxel_mesh;
+#[cfg(feature = "wgpu-backend")]
+pub mod wgpu_backend;
+
+pub use voxel_mesh::{
+    build_chunk_mesh, generate_procedural_block_atlas, tile_for_block, BlockTextureTile, ChunkMesh,
+    VoxelVertex, ATLAS_HEIGHT, ATLAS_TILE_COUNT, ATLAS_WIDTH, TILE_SIZE,
+};
+#[cfg(feature = "wgpu-backend")]
+pub use wgpu_backend::{build_view_proj, VoxelGlobals, WgpuVoxelRenderer};
+
 use std::any::Any;
 use std::num::NonZeroU32;
 use std::time::Duration;

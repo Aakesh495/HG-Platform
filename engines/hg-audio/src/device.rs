@@ -222,7 +222,7 @@ pub mod cpal_backend {
             let err_flags = Arc::clone(&flags);
             let stream = device
                 .build_output_stream(
-                    &config,
+                    config,
                     move |data: &mut [f32], _| {
                         for sample in data.iter_mut() {
                             *sample = 0.0;
