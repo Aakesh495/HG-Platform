@@ -92,6 +92,7 @@ impl RuntimeServerState {
             },
         );
         for id in [
+            hg_resource::RESOURCE_ENGINE_SUBSYSTEM_ID,
             hg_physics::PHYSICS_ENGINE_SUBSYSTEM_ID,
             hg_world::WORLD_ENGINE_SUBSYSTEM_ID,
             hg_entity::ENTITY_ENGINE_SUBSYSTEM_ID,
@@ -104,6 +105,10 @@ impl RuntimeServerState {
                 },
             );
         }
+        let resource_reg =
+            hg_resource::ResourceRegistry::new(None, hg_resource::DEFAULT_CACHE_BUDGET_BYTES)
+                .expect("valid default resource registry");
+        let resource_sub = hg_resource::ResourceEngineSubsystem::new(resource_reg, None);
         let world = hg_world::WorldEngine::new("hg-native-world");
         let mut physics_sub =
             hg_physics::PhysicsEngineSubsystem::new(hg_physics::PhysicsWorld::new());
@@ -135,6 +140,7 @@ impl RuntimeServerState {
             .register_subsystem(ChunkStoreSubsystem::new())
         })
         .and_then(|b| b.register_subsystem(SimdComputeSubsystem::new()))
+        .and_then(|b| b.register_subsystem(resource_sub))
         .and_then(|b| b.register_subsystem(physics_sub))
         .and_then(|b| b.register_subsystem(world_sub))
         .and_then(|b| b.register_subsystem(entity_sub))

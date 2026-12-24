@@ -1,0 +1,24 @@
+[package]
+name = "hg-resource"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+authors.workspace = true
+description = "HG Resource Engine — safe, bounded, dependency-aware asset loading, caching, hot reload, and diagnostics for HG Platform"
+
+[dependencies]
+hg-core = { path = "../hg-core" }
+hg-performance = { path = "../hg-performance" }
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hg-entity = { path = "../hg-entity" }
+hg-graphics = { path = "../hg-graphics" }
+hg-physics = { path = "../hg-physics" }
+hg-world = { path = "../hg-world" }
+tempfile = "3"

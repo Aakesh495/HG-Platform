@@ -21,6 +21,7 @@ members = [
     "engines/hg-physics",
     "engines/hg-graphics",
     "engines/hg-world",
+    "engines/hg-resource",
 ]
 
 [workspace.package]

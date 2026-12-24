@@ -21,6 +21,7 @@ hg-logging = { path = "../../crates/hg-logging" }
 hg-performance = { path = "../../engines/hg-performance" }
 hg-physics = { path = "../../engines/hg-physics" }
 hg-platform-core = { path = "../../crates/hg-platform-core" }
+hg-resource = { path = "../../engines/hg-resource" }
 hg-simd = { path = "../../engines/hg-simd" }
 hg-world = { path = "../../engines/hg-world" }
 serde_json.workspace = true
