@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ChunkCoord, VoxelId, WorldChunk, CHUNK_SIZE, CHUNK_VOLUME};
 
+use super::extras::{McBlockEntity, McLightSection};
 use super::loader::{McWorldError, McWorldResult};
 use super::nbt::NbtTag;
 
@@ -241,7 +242,7 @@ impl McHeightmaps {
 }
 
 /// Decoded vertical chunk section (`16×16×16`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct McChunkSection {
     /// Section Y index (`y = section_y * 16`).
     pub section_y: i8,
@@ -249,14 +250,16 @@ pub struct McChunkSection {
     pub block_states: Option<McBlockSection>,
     /// Biomes container when present.
     pub biomes: Option<McBiomeSection>,
-    /// True if raw `BlockLight` bytes (`2048`) were present.
-    pub has_block_light: bool,
-    /// True if raw `SkyLight` bytes (`2048`) were present.
-    pub has_sky_light: bool,
+    /// Preserved `BlockLight` 4-bit nibble array (`2,048` bytes) when present.
+    pub block_light: Option<McLightSection>,
+    /// Preserved `SkyLight` 4-bit nibble array (`2,048` bytes) when present.
+    pub sky_light: Option<McLightSection>,
+    /// Unrecognized section tags preserved verbatim.
+    pub extra_nbt: BTreeMap<String, NbtTag>,
 }
 
 /// Decoded Minecraft Java Edition 26.3 chunk column.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct McChunk {
     /// Chunk `DataVersion` (`5023` for MC 26.3).
     pub data_version: i32,
@@ -272,6 +275,10 @@ pub struct McChunk {
     pub heightmaps: McHeightmaps,
     /// Decoded vertical sections keyed by `section_y` for deterministic ordering.
     pub sections: BTreeMap<i8, McChunkSection>,
+    /// Decoded block entities (`block_entities`) preserving all raw fields.
+    pub block_entities: Vec<McBlockEntity>,
+    /// Unrecognized chunk root tags preserved verbatim.
+    pub extra_nbt: BTreeMap<String, NbtTag>,
 }
 
 impl McChunk {
@@ -308,6 +315,30 @@ impl McChunk {
             }
         }
 
+        let mut block_entities = Vec::new();
+        if let Some(be_list) = map.get("block_entities").and_then(NbtTag::as_list) {
+            for entry in be_list {
+                block_entities.push(McBlockEntity::from_nbt(entry)?);
+            }
+        }
+
+        let mut extra_nbt = BTreeMap::new();
+        for (k, v) in map {
+            if !matches!(
+                k.as_str(),
+                "DataVersion"
+                    | "xPos"
+                    | "yPos"
+                    | "zPos"
+                    | "Status"
+                    | "Heightmaps"
+                    | "sections"
+                    | "block_entities"
+            ) {
+                extra_nbt.insert(k.clone(), v.clone());
+            }
+        }
+
         Ok(Self {
             data_version,
             x_pos,
@@ -316,6 +347,8 @@ impl McChunk {
             status,
             heightmaps,
             sections,
+            block_entities,
+            extra_nbt,
         })
     }
 
@@ -397,14 +430,40 @@ fn decode_section(tag: &NbtTag) -> McWorldResult<McChunkSection> {
         Some(b) => Some(decode_biomes(b)?),
         None => None,
     };
-    let has_block_light = map.contains_key("BlockLight");
-    let has_sky_light = map.contains_key("SkyLight");
+    let block_light = match map.get("BlockLight") {
+        Some(tag) => {
+            let arr = tag.as_byte_array().ok_or_else(|| {
+                McWorldError::InvalidChunk("BlockLight must be TAG_Byte_Array".into())
+            })?;
+            Some(McLightSection::from_i8_slice(arr, "BlockLight")?)
+        }
+        None => None,
+    };
+    let sky_light = match map.get("SkyLight") {
+        Some(tag) => {
+            let arr = tag.as_byte_array().ok_or_else(|| {
+                McWorldError::InvalidChunk("SkyLight must be TAG_Byte_Array".into())
+            })?;
+            Some(McLightSection::from_i8_slice(arr, "SkyLight")?)
+        }
+        None => None,
+    };
+    let mut extra_nbt = BTreeMap::new();
+    for (k, v) in map {
+        if !matches!(
+            k.as_str(),
+            "Y" | "block_states" | "biomes" | "BlockLight" | "SkyLight"
+        ) {
+            extra_nbt.insert(k.clone(), v.clone());
+        }
+    }
     Ok(McChunkSection {
         section_y,
         block_states,
         biomes,
-        has_block_light,
-        has_sky_light,
+        block_light,
+        sky_light,
+        extra_nbt,
     })
 }
 

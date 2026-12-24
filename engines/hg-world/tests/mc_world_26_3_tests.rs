@@ -258,17 +258,19 @@ fn region_validates_bounds_overlaps_and_reports_unsupported_codecs() {
     zenc.write_all(&raw_nbt).unwrap();
     let zpayload = zenc.finish().unwrap();
 
-    // Valid zlib + uncompressed + gzip slots, plus LZ4 (4) and external overflow (0x82).
+    // Valid zlib + gzip + uncompressed + LZ4 (4), external overflow (0x82), and unknown codec (99).
     let gz_payload = write_nbt_gzip("", &build_synthetic_26_3_chunk_nbt(1, 0)).unwrap();
+    let lz4_payload = hg_world::mc_world::encode_lz4_java_raw_block(&raw_nbt).unwrap();
     let region_bytes = build_region_bytes(&[
         (0, 0, 2, zpayload),
         (1, 0, 1, gz_payload),
         (2, 0, 3, raw_nbt),
-        (3, 0, 4, vec![0x01, 0x02]),
+        (3, 0, 4, lz4_payload),
         (4, 0, 0x82, vec![0x00]),
+        (5, 0, 99, vec![0x00]),
     ]);
     let region = McRegionFile::from_bytes(0, 0, region_bytes).unwrap();
-    assert_eq!(region.present_count(), 5);
+    assert_eq!(region.present_count(), 6);
 
     assert_eq!(
         region.chunk_payload(0, 0).unwrap().unwrap().0,
@@ -286,12 +288,16 @@ fn region_validates_bounds_overlaps_and_reports_unsupported_codecs() {
         .read_chunk_nbt(2, 0, &NbtLimits::default())
         .unwrap()
         .is_some());
-    assert!(matches!(
-        region.read_chunk_nbt(3, 0, &NbtLimits::default()),
-        Err(McWorldError::UnsupportedCompression(_))
-    ));
+    assert!(region
+        .read_chunk_nbt(3, 0, &NbtLimits::default())
+        .unwrap()
+        .is_some());
     assert!(matches!(
         region.read_chunk_nbt(4, 0, &NbtLimits::default()),
+        Err(McWorldError::MissingExternalChunk(_))
+    ));
+    assert!(matches!(
+        region.read_chunk_nbt(5, 0, &NbtLimits::default()),
         Err(McWorldError::UnsupportedCompression(_))
     ));
 

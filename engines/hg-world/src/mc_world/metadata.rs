@@ -29,8 +29,7 @@ pub struct McDifficultySettings {
 }
 
 /// Global world metadata parsed from `level.dat`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct McLevelMetadata {
     /// World display name (`LevelName`).
     pub level_name: String,
@@ -58,6 +57,8 @@ pub struct McLevelMetadata {
     pub has_inline_world_gen_settings: bool,
     /// True if this world reports `DataVersion == 5023` (Minecraft Java Edition 26.3).
     pub is_mc_26_3: bool,
+    /// Unrecognized `Data` compound tags preserved verbatim.
+    pub extra_nbt: BTreeMap<String, NbtTag>,
 }
 
 impl McLevelMetadata {
@@ -117,6 +118,31 @@ impl McLevelMetadata {
         let has_inline_world_gen_settings = data.contains_key("WorldGenSettings");
         let is_mc_26_3 = data_version == Some(super::chunk::MINECRAFT_26_3_DATA_VERSION);
 
+        let mut extra_nbt = BTreeMap::new();
+        for (k, v) in data {
+            if !matches!(
+                k.as_str(),
+                "LevelName"
+                    | "DataVersion"
+                    | "Version"
+                    | "version_history"
+                    | "GameType"
+                    | "spawn"
+                    | "SpawnX"
+                    | "SpawnY"
+                    | "SpawnZ"
+                    | "LastPlayed"
+                    | "Time"
+                    | "singleplayer_uuid"
+                    | "difficulty_settings"
+                    | "Difficulty"
+                    | "hardcore"
+                    | "DifficultyLocked"
+            ) {
+                extra_nbt.insert(k.clone(), v.clone());
+            }
+        }
+
         Ok(Self {
             level_name,
             data_version,
@@ -131,6 +157,7 @@ impl McLevelMetadata {
             difficulty,
             has_inline_world_gen_settings,
             is_mc_26_3,
+            extra_nbt,
         })
     }
 }

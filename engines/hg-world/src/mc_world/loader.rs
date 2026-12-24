@@ -9,6 +9,7 @@ use thiserror::Error;
 use crate::WorldEngine;
 
 use super::chunk::{BlockStateRegistry, ChunkPaletteFormat, McChunk};
+use super::extras::{McEntityChunk, McGameRules, McPoiChunk};
 use super::metadata::{McLevelMetadata, McWorldGenSettings};
 use super::nbt::NbtLimits;
 use super::region::McRegionFile;
@@ -25,7 +26,7 @@ pub enum McWorldError {
     /// Rejected symlink or path-traversal attempt.
     #[error("Unsafe world path rejected: {0}")]
     UnsafePath(String),
-    /// Decompression error (corrupt gzip/zlib stream).
+    /// Decompression error (corrupt gzip/zlib/lz4 stream).
     #[error("Decompression failed: {0}")]
     DecompressionFailed(String),
     /// Malformed NBT payload.
@@ -37,26 +38,52 @@ pub enum McWorldError {
     /// Malformed `.mca` region structure or sector bounds violation.
     #[error("Invalid region file: {0}")]
     InvalidRegion(String),
-    /// Valid compression marker that is not decoded in Phase 15 (e.g. LZ4, `.mcc`).
+    /// Referenced external `.mcc` overflow chunk file could not be found.
+    #[error("Missing external chunk file: {0}")]
+    MissingExternalChunk(String),
+    /// Unknown compression scheme ID.
     #[error("Unsupported compression: {0}")]
     UnsupportedCompression(String),
-    /// Malformed `level.dat` or `world_gen_settings.dat`.
+    /// Malformed `level.dat`, `world_gen_settings.dat`, or `game_rules.dat`.
     #[error("Invalid world metadata: {0}")]
     InvalidMetadata(String),
-    /// Malformed chunk/section/palette/heightmap payload.
+    /// Malformed chunk/section/palette/heightmap/light/entity/POI payload.
     #[error("Invalid chunk data: {0}")]
     InvalidChunk(String),
+}
+
+/// Parallel `.mca` region storage folders maintained per dimension in MC 26.1+ / 26.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McRegionKind {
+    /// Terrain chunks, palettes, biomes, heightmaps, lighting, and block entities (`region/`).
+    Region,
+    /// Dynamic entity records (`entities/`).
+    Entities,
+    /// Point of Interest spatial index (`poi/`).
+    Poi,
+}
+
+impl McRegionKind {
+    /// Subfolder name under the dimension directory.
+    pub const fn folder_name(self) -> &'static str {
+        match self {
+            Self::Region => "region",
+            Self::Entities => "entities",
+            Self::Poi => "poi",
+        }
+    }
 }
 
 /// Supported built-in Minecraft dimensions under the 26.1+ / 26.3 namespaced layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McDimension {
-    /// `dimensions/minecraft/overworld` (fallback legacy `region/`).
+    /// `dimensions/minecraft/overworld` (fallback legacy root).
     Overworld,
-    /// `dimensions/minecraft/the_nether` (fallback legacy `DIM-1/region/`).
+    /// `dimensions/minecraft/the_nether` (fallback legacy `DIM-1/`).
     TheNether,
-    /// `dimensions/minecraft/the_end` (fallback legacy `DIM1/region/`).
+    /// `dimensions/minecraft/the_end` (fallback legacy `DIM1/`).
     TheEnd,
 }
 
@@ -70,6 +97,16 @@ impl McDimension {
         }
     }
 
+    /// Returns the namespaced folder path for `kind` (`region`, `entities`, or `poi`).
+    pub fn namespaced_kind_rel(self, kind: McRegionKind) -> String {
+        let base = match self {
+            Self::Overworld => "dimensions/minecraft/overworld",
+            Self::TheNether => "dimensions/minecraft/the_nether",
+            Self::TheEnd => "dimensions/minecraft/the_end",
+        };
+        format!("{base}/{}", kind.folder_name())
+    }
+
     /// Returns the legacy pre-26.1 fallback folder path relative to the world root.
     pub const fn legacy_region_rel(self) -> &'static str {
         match self {
@@ -78,13 +115,22 @@ impl McDimension {
             Self::TheEnd => "DIM1/region",
         }
     }
+
+    /// Returns the legacy pre-26.1 fallback folder path for `kind`.
+    pub fn legacy_kind_rel(self, kind: McRegionKind) -> String {
+        match self {
+            Self::Overworld => kind.folder_name().to_string(),
+            Self::TheNether => format!("DIM-1/{}", kind.folder_name()),
+            Self::TheEnd => format!("DIM1/{}", kind.folder_name()),
+        }
+    }
 }
 
 /// Directory layout detected when opening a world save.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum McRegionLayout {
-    /// Native 26.1+ / 26.3 `dimensions/minecraft/<dim>/region/` layout.
+    /// Native 26.1+ / 26.3 `dimensions/minecraft/<dim>/<kind>/` layout.
     Namespaced26_3,
     /// Pre-26.1 legacy layout (`region/`, `DIM-1/region/`, `DIM1/region/`).
     Legacy,
@@ -102,12 +148,18 @@ pub struct McWorldDiagnostics {
     pub is_mc_26_3: bool,
     /// Detected region layout for the overworld.
     pub region_layout: McRegionLayout,
-    /// Number of valid `.mca` region files discovered.
+    /// Number of valid `.mca` region files discovered in `region/`.
     pub region_files_discovered: usize,
-    /// Number of chunks successfully decoded.
+    /// True if `data/minecraft/game_rules.dat` was loaded.
+    pub has_game_rules: bool,
+    /// Number of terrain chunks successfully decoded.
     pub chunks_decoded: u64,
     /// Number of sections converted into [`crate::WorldChunk`].
     pub sections_loaded: u64,
+    /// Number of ordinary entity records decoded from `entities/`.
+    pub entities_decoded: u64,
+    /// Number of POI sections decoded from `poi/`.
+    pub poi_sections_decoded: u64,
     /// Number of chunk/region decode errors isolated and recorded.
     pub decode_errors: u64,
     /// Distinct block IDs registered inside [`BlockStateRegistry`].
@@ -124,17 +176,20 @@ pub struct McWorldLoader {
     limits: NbtLimits,
     metadata: McLevelMetadata,
     world_gen: Option<McWorldGenSettings>,
+    game_rules: Option<McGameRules>,
     block_registry: BlockStateRegistry,
     region_layout: McRegionLayout,
     chunks_decoded: u64,
     sections_loaded: u64,
+    entities_decoded: u64,
+    poi_sections_decoded: u64,
     decode_errors: u64,
     last_palette_format: Option<ChunkPaletteFormat>,
 }
 
 impl McWorldLoader {
-    /// Opens a world directory read-only, rejecting symlinks and loading `level.dat`
-    /// plus companion `data/minecraft/world_gen_settings.dat` when present.
+    /// Opens a world directory read-only, rejecting symlinks and loading `level.dat`,
+    /// `data/minecraft/world_gen_settings.dat`, and `data/minecraft/game_rules.dat` when present.
     pub fn open_readonly(world_root: &Path, limits: NbtLimits) -> McWorldResult<Self> {
         let meta = fs::symlink_metadata(world_root).map_err(|e| {
             McWorldError::Io(format!("stat world root {}: {e}", world_root.display()))
@@ -162,16 +217,27 @@ impl McWorldLoader {
             None
         };
 
-        let (_, region_layout) = resolve_region_dir(world_root, McDimension::Overworld);
+        let game_rules_path = world_root.join("data/minecraft/game_rules.dat");
+        let game_rules = if game_rules_path.exists() {
+            Some(McGameRules::from_file(&game_rules_path, &limits)?)
+        } else {
+            None
+        };
+
+        let (_, region_layout) =
+            resolve_kind_dir(world_root, McDimension::Overworld, McRegionKind::Region);
         Ok(Self {
             root: world_root.to_path_buf(),
             limits,
             metadata,
             world_gen,
+            game_rules,
             block_registry: BlockStateRegistry::new(),
             region_layout,
             chunks_decoded: 0,
             sections_loaded: 0,
+            entities_decoded: 0,
+            poi_sections_decoded: 0,
             decode_errors: 0,
             last_palette_format: None,
         })
@@ -187,6 +253,11 @@ impl McWorldLoader {
         self.world_gen.as_ref()
     }
 
+    /// Returns companion `data/minecraft/game_rules.dat` if present.
+    pub fn game_rules(&self) -> Option<&McGameRules> {
+        self.game_rules.as_ref()
+    }
+
     /// Returns the block state registry mapping namespaced IDs to [`crate::VoxelId`].
     pub fn block_registry(&self) -> &BlockStateRegistry {
         &self.block_registry
@@ -197,9 +268,18 @@ impl McWorldLoader {
         self.region_layout
     }
 
-    /// Lists valid `(region_x, region_z, path)` `.mca` files for `dimension` in deterministic order.
+    /// Lists valid `(region_x, region_z, path)` `.mca` files for `dimension` (`region/`).
     pub fn list_regions(&self, dimension: McDimension) -> McWorldResult<Vec<(i32, i32, PathBuf)>> {
-        let (dir, _layout) = resolve_region_dir(&self.root, dimension);
+        self.list_regions_of_kind(dimension, McRegionKind::Region)
+    }
+
+    /// Lists valid `(region_x, region_z, path)` `.mca` files for `dimension` and `kind`.
+    pub fn list_regions_of_kind(
+        &self,
+        dimension: McDimension,
+        kind: McRegionKind,
+    ) -> McWorldResult<Vec<(i32, i32, PathBuf)>> {
+        let (dir, _layout) = resolve_kind_dir(&self.root, dimension, kind);
         let Some(region_dir) = dir else {
             return Ok(Vec::new());
         };
@@ -232,19 +312,19 @@ impl McWorldLoader {
         Ok(out)
     }
 
-    /// Loads one chunk from the region covering `(chunk_x, chunk_z)` in `dimension`.
-    pub fn load_chunk(
+    fn load_raw_chunk_nbt(
         &mut self,
         dimension: McDimension,
+        kind: McRegionKind,
         chunk_x: i32,
         chunk_z: i32,
-    ) -> McWorldResult<Option<McChunk>> {
+    ) -> McWorldResult<Option<super::nbt::NbtTag>> {
         let region_x = chunk_x.div_euclid(32);
         let region_z = chunk_z.div_euclid(32);
         let local_x = chunk_x.rem_euclid(32) as u8;
         let local_z = chunk_z.rem_euclid(32) as u8;
 
-        let (dir, _) = resolve_region_dir(&self.root, dimension);
+        let (dir, _) = resolve_kind_dir(&self.root, dimension, kind);
         let Some(region_dir) = dir else {
             return Ok(None);
         };
@@ -259,13 +339,26 @@ impl McWorldLoader {
                 return Err(e);
             }
         };
-        let nbt = match region.read_chunk_nbt(local_x, local_z, &self.limits) {
-            Ok(Some(n)) => n,
-            Ok(None) => return Ok(None),
+        match region.read_chunk_nbt(local_x, local_z, &self.limits) {
+            Ok(nbt) => Ok(nbt),
             Err(e) => {
                 self.decode_errors += 1;
-                return Err(e);
+                Err(e)
             }
+        }
+    }
+
+    /// Loads one terrain chunk from `region/r.<rx>.<rz>.mca` in `dimension`.
+    pub fn load_chunk(
+        &mut self,
+        dimension: McDimension,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> McWorldResult<Option<McChunk>> {
+        let Some(nbt) =
+            self.load_raw_chunk_nbt(dimension, McRegionKind::Region, chunk_x, chunk_z)?
+        else {
+            return Ok(None);
         };
         let chunk = match McChunk::from_nbt(&nbt) {
             Ok(c) => c,
@@ -281,6 +374,51 @@ impl McWorldLoader {
         }
         self.chunks_decoded += 1;
         Ok(Some(chunk))
+    }
+
+    /// Loads one entity chunk from `entities/r.<rx>.<rz>.mca` in `dimension`.
+    pub fn load_entity_chunk(
+        &mut self,
+        dimension: McDimension,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> McWorldResult<Option<McEntityChunk>> {
+        let Some(nbt) =
+            self.load_raw_chunk_nbt(dimension, McRegionKind::Entities, chunk_x, chunk_z)?
+        else {
+            return Ok(None);
+        };
+        let entity_chunk = match McEntityChunk::from_nbt(&nbt) {
+            Ok(ec) => ec,
+            Err(e) => {
+                self.decode_errors += 1;
+                return Err(e);
+            }
+        };
+        self.entities_decoded += entity_chunk.entities.len() as u64;
+        Ok(Some(entity_chunk))
+    }
+
+    /// Loads one POI chunk from `poi/r.<rx>.<rz>.mca` in `dimension`.
+    pub fn load_poi_chunk(
+        &mut self,
+        dimension: McDimension,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> McWorldResult<Option<McPoiChunk>> {
+        let Some(nbt) = self.load_raw_chunk_nbt(dimension, McRegionKind::Poi, chunk_x, chunk_z)?
+        else {
+            return Ok(None);
+        };
+        let poi_chunk = match McPoiChunk::from_nbt(&nbt) {
+            Ok(pc) => pc,
+            Err(e) => {
+                self.decode_errors += 1;
+                return Err(e);
+            }
+        };
+        self.poi_sections_decoded += poi_chunk.sections.len() as u64;
+        Ok(Some(poi_chunk))
     }
 
     /// Converts a specific vertical `section_y` of `chunk` into `world` (`hg_world::WorldEngine`).
@@ -310,8 +448,11 @@ impl McWorldLoader {
             is_mc_26_3: self.metadata.is_mc_26_3,
             region_layout: self.region_layout,
             region_files_discovered,
+            has_game_rules: self.game_rules.is_some(),
             chunks_decoded: self.chunks_decoded,
             sections_loaded: self.sections_loaded,
+            entities_decoded: self.entities_decoded,
+            poi_sections_decoded: self.poi_sections_decoded,
             decode_errors: self.decode_errors,
             registered_block_ids: self.block_registry.len(),
             last_palette_format: self.last_palette_format,
@@ -319,12 +460,16 @@ impl McWorldLoader {
     }
 }
 
-fn resolve_region_dir(root: &Path, dimension: McDimension) -> (Option<PathBuf>, McRegionLayout) {
-    let namespaced = root.join(dimension.namespaced_region_rel());
+fn resolve_kind_dir(
+    root: &Path,
+    dimension: McDimension,
+    kind: McRegionKind,
+) -> (Option<PathBuf>, McRegionLayout) {
+    let namespaced = root.join(dimension.namespaced_kind_rel(kind));
     if namespaced.is_dir() {
         return (Some(namespaced), McRegionLayout::Namespaced26_3);
     }
-    let legacy = root.join(dimension.legacy_region_rel());
+    let legacy = root.join(dimension.legacy_kind_rel(kind));
     if legacy.is_dir() {
         return (Some(legacy), McRegionLayout::Legacy);
     }

@@ -1,13 +1,17 @@
-//! Anvil `.mca` region file reader with strict sector bounds validation.
+//! Anvil `.mca` region file reader with strict sector bounds, `LZ4Block`, and `.mcc` support.
 //!
 //! Layout:
 //! - Sector 0 (bytes `0..4096`): 1,024 4-byte location entries (`offset: u24 BE`, `count: u8`).
 //! - Sector 1 (bytes `4096..8192`): 1,024 4-byte Unix timestamp entries (`u32 BE`).
-//! - Sectors 2+: chunk payloads prefixed with `length: u32 BE` and `compression: u8`
-//!   (`1`=GZip, `2`=Zlib, `3`=Uncompressed, `4`=LZ4, `0x80` bit = external `.mcc` file).
+//! - Sectors 2+: chunk payloads prefixed with `length: u32 BE` and `compression: u8`:
+//!   - `1` = GZip (RFC 1952)
+//!   - `2` = Zlib (RFC 1950, default)
+//!   - `3` = Uncompressed raw NBT
+//!   - `4` = `lz4-java` `LZ4Block` stream
+//!   - `0x80` bit set = external overflow file `c.<chunk_x>.<chunk_z>.mcc` in the same folder
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::loader::{McWorldError, McWorldResult};
 use super::nbt::{decompress_bounded, read_nbt, NbtCompression, NbtLimits, NbtTag};
@@ -22,6 +26,8 @@ pub const REGION_CHUNK_SLOTS: usize = REGION_EDGE_CHUNKS * REGION_EDGE_CHUNKS;
 pub const REGION_HEADER_BYTES: usize = REGION_SECTOR_BYTES * 2;
 /// Default maximum region file size allowed when reading untrusted files (64 MiB).
 pub const MAX_REGION_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Default maximum external `.mcc` overflow file size (32 MiB).
+pub const MAX_EXTERNAL_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Compression scheme recorded in a chunk's 5-byte `.mca` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,9 +38,9 @@ pub enum McRegionCompression {
     Zlib,
     /// Type `3` — Uncompressed raw NBT.
     Uncompressed,
-    /// Type `4` — LZ4 (recognized, not yet decoded in Phase 15).
+    /// Type `4` — `lz4-java` `LZ4Block` stream.
     Lz4,
-    /// High bit `0x80` — external `.mcc` overflow file (recognized, not yet decoded).
+    /// High bit `0x80` — external `c.<cx>.<cz>.mcc` overflow file with base codec ID (`1..=4`).
     ExternalOverflow(u8),
 }
 
@@ -60,6 +66,8 @@ pub struct McRegionFile {
     pub region_x: i32,
     /// Region Z coordinate (`r.<region_x>.<region_z>.mca`).
     pub region_z: i32,
+    /// Parent directory containing this `.mca` file (used to safely resolve `.mcc` overflow files).
+    base_dir: Option<PathBuf>,
     entries: Vec<Option<McRegionEntry>>,
     bytes: Vec<u8>,
 }
@@ -95,7 +103,15 @@ impl McRegionFile {
         }
         let bytes = fs::read(path)
             .map_err(|e| McWorldError::Io(format!("read region {}: {e}", path.display())))?;
-        Self::from_bytes(region_x, region_z, bytes)
+        let mut region = Self::from_bytes(region_x, region_z, bytes)?;
+        region.base_dir = path.parent().map(Path::to_path_buf);
+        Ok(region)
+    }
+
+    /// Attaches a directory for resolving external `c.<cx>.<cz>.mcc` chunk overflow files.
+    pub fn with_base_dir(mut self, dir: PathBuf) -> Self {
+        self.base_dir = Some(dir);
+        self
     }
 
     /// Validates an Anvil `.mca` region buffer and indexes all present chunk slots.
@@ -175,6 +191,7 @@ impl McRegionFile {
         Ok(Self {
             region_x,
             region_z,
+            base_dir: None,
             entries,
             bytes,
         })
@@ -257,6 +274,9 @@ impl McRegionFile {
     }
 
     /// Decompresses and parses the root NBT compound for local chunk `(local_x, local_z)`.
+    ///
+    /// Automatically resolves external `c.<cx>.<cz>.mcc` overflow files safely inside
+    /// the same region directory when `compression & 0x80 != 0`.
     pub fn read_chunk_nbt(
         &self,
         local_x: u8,
@@ -266,23 +286,112 @@ impl McRegionFile {
         let Some((compression, payload)) = self.chunk_payload(local_x, local_z)? else {
             return Ok(None);
         };
-        let nbt_comp = match compression {
-            McRegionCompression::GZip => NbtCompression::GZip,
-            McRegionCompression::Zlib => NbtCompression::Zlib,
-            McRegionCompression::Uncompressed => NbtCompression::None,
-            McRegionCompression::Lz4 => {
-                return Err(McWorldError::UnsupportedCompression(
-                    "LZ4 (type 4) region chunks are not yet supported in Phase 15".to_string(),
-                ));
+        let decompressed = match compression {
+            McRegionCompression::GZip => {
+                decompress_bounded(payload, NbtCompression::GZip, limits.max_decompressed_bytes)?
             }
-            McRegionCompression::ExternalOverflow(inner) => {
-                return Err(McWorldError::UnsupportedCompression(format!(
-                    "external .mcc overflow chunk (base compression {inner}) is not yet supported in Phase 15"
-                )));
+            McRegionCompression::Zlib => {
+                decompress_bounded(payload, NbtCompression::Zlib, limits.max_decompressed_bytes)?
+            }
+            McRegionCompression::Uncompressed => {
+                decompress_bounded(payload, NbtCompression::None, limits.max_decompressed_bytes)?
+            }
+            McRegionCompression::Lz4 => decompress_bounded(
+                payload,
+                NbtCompression::Lz4Java,
+                limits.max_decompressed_bytes,
+            )?,
+            McRegionCompression::ExternalOverflow(inner_id) => {
+                let inner_comp = match inner_id {
+                    1 => NbtCompression::GZip,
+                    2 => NbtCompression::Zlib,
+                    3 => NbtCompression::None,
+                    4 => NbtCompression::Lz4Java,
+                    other => {
+                        return Err(McWorldError::UnsupportedCompression(format!(
+                            "unknown external .mcc compression id {other}"
+                        )));
+                    }
+                };
+                let ext_bytes = self.read_external_chunk_file(local_x, local_z, limits)?;
+                decompress_bounded(&ext_bytes, inner_comp, limits.max_decompressed_bytes)?
             }
         };
-        let decompressed = decompress_bounded(payload, nbt_comp, limits.max_decompressed_bytes)?;
         let (_name, root) = read_nbt(&decompressed, limits)?;
         Ok(Some(root))
+    }
+
+    fn read_external_chunk_file(
+        &self,
+        local_x: u8,
+        local_z: u8,
+        limits: &NbtLimits,
+    ) -> McWorldResult<Vec<u8>> {
+        let Some(base_dir) = self.base_dir.as_deref() else {
+            return Err(McWorldError::MissingExternalChunk(
+                "external .mcc chunk referenced but region has no base directory".into(),
+            ));
+        };
+        let chunk_x = self
+            .region_x
+            .checked_mul(REGION_EDGE_CHUNKS as i32)
+            .and_then(|v| v.checked_add(i32::from(local_x)))
+            .ok_or_else(|| McWorldError::InvalidRegion("external chunk_x overflow".into()))?;
+        let chunk_z = self
+            .region_z
+            .checked_mul(REGION_EDGE_CHUNKS as i32)
+            .and_then(|v| v.checked_add(i32::from(local_z)))
+            .ok_or_else(|| McWorldError::InvalidRegion("external chunk_z overflow".into()))?;
+
+        // Filename is generated strictly from validated integers — zero untrusted path input.
+        let file_name = format!("c.{chunk_x}.{chunk_z}.mcc");
+        let path = base_dir.join(&file_name);
+        if !path.exists() {
+            return Err(McWorldError::MissingExternalChunk(format!(
+                "missing external chunk file '{file_name}'"
+            )));
+        }
+
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| McWorldError::Io(format!("stat external chunk {file_name}: {e}")))?;
+        if meta.file_type().is_symlink() {
+            return Err(McWorldError::UnsafePath(format!(
+                "refusing symlink external chunk file '{file_name}'"
+            )));
+        }
+        if !meta.is_file() {
+            return Err(McWorldError::UnsafePath(format!(
+                "external chunk '{file_name}' is not a regular file"
+            )));
+        }
+
+        // Verify canonical containment inside `base_dir` to defeat reparse/junction escapes.
+        let canon_base = base_dir
+            .canonicalize()
+            .map_err(|e| McWorldError::Io(format!("canonicalize region dir: {e}")))?;
+        let canon_file = path
+            .canonicalize()
+            .map_err(|e| McWorldError::Io(format!("canonicalize {file_name}: {e}")))?;
+        if canon_file.parent() != Some(canon_base.as_path()) {
+            return Err(McWorldError::UnsafePath(format!(
+                "external chunk '{file_name}' escapes region directory"
+            )));
+        }
+
+        let max_file = MAX_EXTERNAL_CHUNK_BYTES.min(limits.max_decompressed_bytes as u64);
+        if meta.len() == 0 {
+            return Err(McWorldError::InvalidRegion(format!(
+                "external chunk '{file_name}' is empty"
+            )));
+        }
+        if meta.len() > max_file {
+            return Err(McWorldError::NbtLimitExceeded(format!(
+                "external chunk '{file_name}' ({} bytes) exceeds limit {max_file}",
+                meta.len()
+            )));
+        }
+
+        fs::read(&canon_file)
+            .map_err(|e| McWorldError::Io(format!("read external chunk {file_name}: {e}")))
     }
 }

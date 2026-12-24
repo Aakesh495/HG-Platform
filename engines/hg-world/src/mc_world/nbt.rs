@@ -2,7 +2,13 @@
 //!
 //! Enforces configurable limits on recursion depth, total tag count, string length,
 //! array element counts, and decompressed payload size to defend against malformed
-//! or maliciously crafted archives (zip/gzip bombs and stack-overflow payloads).
+//! or maliciously crafted archives (zip/gzip/lz4 bombs and stack-overflow payloads).
+//!
+//! Supports **Java Modified UTF-8** (used by `java.io.DataInput.readUTF` in NBT):
+//! - Embedded NUL encoded as two bytes `0xC0 0x80` -> `'\0'`.
+//! - Supplementary Unicode scalar values (`U+10000..=U+10FFFF`) encoded as CESU-8
+//!   UTF-16 surrogate pairs (`0xED 0xA0..=0xAF ... 0xED 0xB0..=0xBF ...`).
+//! - Strict rejection of raw `0x00`, lone surrogates, overlong sequences, and invalid bytes.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -12,6 +18,7 @@ use flate2::write::{GzEncoder, ZlibEncoder};
 use flate2::Compression;
 
 use super::loader::{McWorldError, McWorldResult};
+use super::lz4::decompress_lz4_java_bounded;
 
 /// Default safety bounds for untrusted NBT decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +56,8 @@ pub enum NbtCompression {
     GZip,
     /// Zlib (RFC 1950), default `.mca` compression type `2`.
     Zlib,
+    /// `lz4-java` `LZ4Block` stream (`.mca` compression type `4`).
+    Lz4Java,
 }
 
 /// Complete representation of all 13 standard big-endian NBT tag types (`0..=12`).
@@ -70,7 +79,7 @@ pub enum NbtTag {
     ByteArray(Vec<i8>),
     /// `TAG_String` (8).
     String(String),
-    /// `TAG_List` (9) storing its element type ID and elements.
+    /// `TAG_List` (9).
     List(Vec<NbtTag>),
     /// `TAG_Compound` (10) using deterministic `BTreeMap` key ordering.
     Compound(BTreeMap<String, NbtTag>),
@@ -147,6 +156,22 @@ impl NbtTag {
         }
     }
 
+    /// Returns this tag as an `f64` if it is [`NbtTag::Double`].
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Double(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Returns this tag as a byte slice if it is [`NbtTag::ByteArray`].
+    pub fn as_byte_array(&self) -> Option<&[i8]> {
+        match self {
+            Self::ByteArray(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
     /// Returns this tag as a list slice if it is [`NbtTag::List`].
     pub fn as_list(&self) -> Option<&[NbtTag]> {
         match self {
@@ -172,6 +197,145 @@ impl NbtTag {
     }
 }
 
+/// Decodes a Java Modified UTF-8 byte sequence (including `0xC0 0x80` embedded NUL
+/// and CESU-8 UTF-16 surrogate pairs) strictly into a Rust `String`.
+pub fn decode_modified_utf8(bytes: &[u8]) -> McWorldResult<String> {
+    if bytes.is_ascii() && !bytes.contains(&0) {
+        return String::from_utf8(bytes.to_vec())
+            .map_err(|e| McWorldError::InvalidNbt(format!("invalid ASCII string: {e}")));
+    }
+
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        match b0 {
+            0x00 => {
+                return Err(McWorldError::InvalidNbt(
+                    "raw NUL byte invalid in Java modified UTF-8 (expected 0xC0 0x80)".into(),
+                ));
+            }
+            0x01..=0x7F => {
+                out.push(b0 as char);
+                i += 1;
+            }
+            0xC0..=0xDF => {
+                let b1 = *bytes.get(i + 1).ok_or_else(|| {
+                    McWorldError::InvalidNbt("truncated 2-byte modified UTF-8".into())
+                })?;
+                if (b1 & 0xC0) != 0x80 {
+                    return Err(McWorldError::InvalidNbt(
+                        "invalid continuation byte in 2-byte modified UTF-8".into(),
+                    ));
+                }
+                let cp = ((u32::from(b0 & 0x1F)) << 6) | u32::from(b1 & 0x3F);
+                // Java modified UTF-8 permits 0xC0 0x80 strictly for U+0000; reject other overlongs.
+                if cp != 0 && cp < 0x80 {
+                    return Err(McWorldError::InvalidNbt(format!(
+                        "overlong 2-byte modified UTF-8 encoding for U+{cp:04X}"
+                    )));
+                }
+                let ch = char::from_u32(cp)
+                    .ok_or_else(|| McWorldError::InvalidNbt("invalid 2-byte scalar".into()))?;
+                out.push(ch);
+                i += 2;
+            }
+            0xE0..=0xEF => {
+                let unit = read_cesu8_3byte(bytes, i)?;
+                i += 3;
+                if (0xD800..=0xDBFF).contains(&unit) {
+                    // High surrogate must be immediately followed by a 3-byte low surrogate.
+                    let low = read_cesu8_3byte(bytes, i).map_err(|_| {
+                        McWorldError::InvalidNbt("lone high surrogate in modified UTF-8".into())
+                    })?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return Err(McWorldError::InvalidNbt(
+                            "high surrogate not followed by valid low surrogate".into(),
+                        ));
+                    }
+                    i += 3;
+                    let cp =
+                        0x1_0000 + ((u32::from(unit - 0xD800)) << 10) + u32::from(low - 0xDC00);
+                    let ch = char::from_u32(cp).ok_or_else(|| {
+                        McWorldError::InvalidNbt("invalid surrogate-pair scalar".into())
+                    })?;
+                    out.push(ch);
+                } else if (0xDC00..=0xDFFF).contains(&unit) {
+                    return Err(McWorldError::InvalidNbt(
+                        "unexpected lone low surrogate in modified UTF-8".into(),
+                    ));
+                } else {
+                    let ch = char::from_u32(u32::from(unit))
+                        .ok_or_else(|| McWorldError::InvalidNbt("invalid 3-byte scalar".into()))?;
+                    out.push(ch);
+                }
+            }
+            _ => {
+                return Err(McWorldError::InvalidNbt(format!(
+                    "invalid leading byte 0x{b0:02x} in Java modified UTF-8"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn read_cesu8_3byte(bytes: &[u8], i: usize) -> McWorldResult<u16> {
+    let b0 = *bytes
+        .get(i)
+        .ok_or_else(|| McWorldError::InvalidNbt("truncated 3-byte modified UTF-8".into()))?;
+    let b1 = *bytes
+        .get(i + 1)
+        .ok_or_else(|| McWorldError::InvalidNbt("truncated 3-byte modified UTF-8".into()))?;
+    let b2 = *bytes
+        .get(i + 2)
+        .ok_or_else(|| McWorldError::InvalidNbt("truncated 3-byte modified UTF-8".into()))?;
+    if !(0xE0..=0xEF).contains(&b0) || (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+        return Err(McWorldError::InvalidNbt(
+            "invalid 3-byte modified UTF-8 sequence".into(),
+        ));
+    }
+    let val = ((u16::from(b0 & 0x0F)) << 12) | ((u16::from(b1 & 0x3F)) << 6) | u16::from(b2 & 0x3F);
+    if val < 0x0800 {
+        return Err(McWorldError::InvalidNbt(format!(
+            "overlong 3-byte modified UTF-8 encoding for U+{val:04X}"
+        )));
+    }
+    Ok(val)
+}
+
+/// Encodes a Rust `&str` into Java Modified UTF-8 (`0xC0 0x80` for NUL, CESU-8 pairs for astral).
+pub fn encode_modified_utf8(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if cp == 0 {
+            out.push(0xC0);
+            out.push(0x80);
+        } else if cp <= 0x7F {
+            out.push(cp as u8);
+        } else if cp <= 0x07FF {
+            out.push(0xC0 | ((cp >> 6) as u8));
+            out.push(0x80 | ((cp & 0x3F) as u8));
+        } else if cp <= 0xFFFF {
+            push_cesu8_unit(&mut out, cp as u16);
+        } else {
+            let mut units = [0u16; 2];
+            ch.encode_utf16(&mut units);
+            push_cesu8_unit(&mut out, units[0]);
+            push_cesu8_unit(&mut out, units[1]);
+        }
+    }
+    out
+}
+
+#[inline]
+fn push_cesu8_unit(out: &mut Vec<u8>, u: u16) {
+    out.push(0xE0 | ((u >> 12) as u8));
+    out.push(0x80 | (((u >> 6) & 0x3F) as u8));
+    out.push(0x80 | ((u & 0x3F) as u8));
+}
+
 /// Decompresses `input` using `compression` while strictly enforcing `max_bytes`.
 pub fn decompress_bounded(
     input: &[u8],
@@ -190,6 +354,7 @@ pub fn decompress_bounded(
         }
         NbtCompression::GZip => read_limited(GzDecoder::new(input), max_bytes, "gzip"),
         NbtCompression::Zlib => read_limited(ZlibDecoder::new(input), max_bytes, "zlib"),
+        NbtCompression::Lz4Java => decompress_lz4_java_bounded(input, max_bytes),
     }
 }
 
@@ -208,12 +373,13 @@ fn read_limited<R: Read>(reader: R, max_bytes: usize, label: &str) -> McWorldRes
     Ok(out)
 }
 
-/// Detects compression wrapper from magic bytes (GZip `1F 8B`, Zlib `78`, else raw NBT)
+/// Detects compression wrapper from magic bytes (GZip, Zlib, `LZ4Block`, else raw NBT)
 /// and parses the root named compound.
 pub fn read_nbt_auto(input: &[u8], limits: &NbtLimits) -> McWorldResult<(String, NbtTag)> {
     let compression = match input {
         [0x1F, 0x8B, ..] => NbtCompression::GZip,
         [0x78, 0x01 | 0x5E | 0x9C | 0xDA, ..] => NbtCompression::Zlib,
+        b if b.starts_with(b"LZ4Block") => NbtCompression::Lz4Java,
         _ => NbtCompression::None,
     };
     let raw = decompress_bounded(input, compression, limits.max_decompressed_bytes)?;
@@ -357,11 +523,7 @@ impl<'a> NbtCursor<'a> {
             )));
         }
         let slice = self.take(len)?;
-        // Minecraft NBT uses Java modified UTF-8 for rare embedded NUL / surrogate pairs;
-        // standard UTF-8 covers all valid ASCII/Unicode identifiers and names. Reject
-        // invalid UTF-8 cleanly rather than silently corrupting identifiers.
-        String::from_utf8(slice.to_vec())
-            .map_err(|e| McWorldError::InvalidNbt(format!("invalid UTF-8 string: {e}")))
+        decode_modified_utf8(slice)
     }
 
     fn read_payload(&mut self, tag_id: u8, depth: usize) -> McWorldResult<NbtTag> {
@@ -495,12 +657,12 @@ pub fn write_nbt_zlib(root_name: &str, root: &NbtTag) -> McWorldResult<Vec<u8>> 
 }
 
 fn write_string(out: &mut Vec<u8>, s: &str) -> McWorldResult<()> {
-    let bytes = s.as_bytes();
+    let bytes = encode_modified_utf8(s);
     let len = u16::try_from(bytes.len()).map_err(|_| {
         McWorldError::InvalidNbt(format!("string exceeds u16 length: {} bytes", bytes.len()))
     })?;
     out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(bytes);
+    out.extend_from_slice(&bytes);
     Ok(())
 }
 
