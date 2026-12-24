@@ -17,6 +17,7 @@ members = [
     "engines/hg-chunk-store",
     "engines/hg-performance",
     "engines/hg-core",
+    "engines/hg-entity",
 ]
 
 [workspace.package]

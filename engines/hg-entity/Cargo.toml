@@ -1,0 +1,17 @@
+[package]
+name = "hg-entity"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+authors.workspace = true
+description = "HG Entity Engine — safe, deterministic generational sparse-set ECS for HG Platform"
+
+[dependencies]
+hg-core = { path = "../hg-core" }
+hg-performance = { path = "../hg-performance" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
