@@ -251,6 +251,16 @@ pub enum AppEvent {
         error: Option<String>,
     },
     CpuFreqMeasured(Option<u64>),
+    ModpackOpDone {
+        message: String,
+        is_error: bool,
+        refresh: bool,
+    },
+    WorldOpDone {
+        message: String,
+        is_error: bool,
+        refresh: bool,
+    },
     UpdateCheckFinished {
         checked_at_ms: Option<i64>,
         state: hg_platform_core::UpdateCheckState,
@@ -515,6 +525,10 @@ pub struct AppState {
     pub update_feed_url: String,
     pub update_checking: bool,
     pub update_check_state: Option<hg_platform_core::UpdateCheckState>,
+
+    // Phase 6 background operation guards (prevent duplicate submissions)
+    pub modpack_busy: bool,
+    pub world_op_busy: bool,
 }
 
 impl AppState {
@@ -846,6 +860,8 @@ impl AppState {
             update_feed_url: String::new(),
             update_checking: false,
             update_check_state: None,
+            modpack_busy: false,
+            world_op_busy: false,
         };
         state.spawn_background_startup();
         Ok(state)
@@ -1723,6 +1739,28 @@ impl AppState {
                     self.cpu_freq_loading = false;
                     self.cpu_freq_checked = true;
                     self.cpu_freq_mhz = freq;
+                }
+                AppEvent::ModpackOpDone {
+                    message,
+                    is_error,
+                    refresh,
+                } => {
+                    self.modpack_busy = false;
+                    self.notify(message, is_error);
+                    if refresh {
+                        self.refresh_all_db();
+                    }
+                }
+                AppEvent::WorldOpDone {
+                    message,
+                    is_error,
+                    refresh,
+                } => {
+                    self.world_op_busy = false;
+                    self.notify(message, is_error);
+                    if refresh {
+                        self.refresh_all_db();
+                    }
                 }
                 AppEvent::UpdateCheckFinished {
                     checked_at_ms,

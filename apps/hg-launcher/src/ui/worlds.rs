@@ -1,7 +1,8 @@
 use crate::app::{AppEvent, AppState};
 use crate::minecraft::{backup_world_zip, restore_world_zip};
 use crate::ui::components::{
-    danger_button, empty_state_card, primary_button, secondary_button, status_pill,
+    danger_button, empty_state_card, loading_state_card, primary_button, secondary_button,
+    status_pill,
 };
 use crate::ui::theme::{card_frame, HgPalette};
 use egui::{RichText, Ui, Vec2};
@@ -22,6 +23,15 @@ pub fn render_worlds(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
         });
     });
     ui.add_space(8.0);
+
+    if state.world_op_busy {
+        loading_state_card(
+            ui,
+            "Running world backup, restore, or staging recovery in the background...",
+            pal,
+        );
+        ui.add_space(6.0);
+    }
 
     // Detect orphaned `.{world}.hg-prev` or `.{world}.hg-stage` artifacts under `saves/`.
     if let Some(inst) = state.selected_installation().cloned() {
@@ -53,45 +63,57 @@ pub fn render_worlds(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                         .small()
                         .color(pal.text),
                     );
-                    if danger_button(ui, "Recover All World Staging", Vec2::new(190.0, 28.0), pal)
+                    ui.add_enabled_ui(!state.world_op_busy, |ui| {
+                        if danger_button(
+                            ui,
+                            "Recover All World Staging",
+                            Vec2::new(190.0, 28.0),
+                            pal,
+                        )
                         .clicked()
-                    {
-                        let targets = orphaned_targets.clone();
-                        let tx = state.tx.clone();
-                        state.runtime.spawn(async move {
-                            let res = tokio::task::spawn_blocking(move || {
-                                let mut count = 0usize;
-                                for t in targets {
-                                    if crate::security::recover_interrupted_staging(&t)? {
-                                        count += 1;
+                        {
+                            state.world_op_busy = true;
+                            let targets = orphaned_targets.clone();
+                            let tx = state.tx.clone();
+                            state.runtime.spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    let mut count = 0usize;
+                                    for t in targets {
+                                        if crate::security::recover_interrupted_staging(&t)? {
+                                            count += 1;
+                                        }
+                                    }
+                                    anyhow::Ok(count)
+                                })
+                                .await;
+                                match res {
+                                    Ok(Ok(n)) => {
+                                        let _ = tx.send(AppEvent::WorldOpDone {
+                                            message: format!(
+                                                "Recovered staging state for {n} world(s)."
+                                            ),
+                                            is_error: false,
+                                            refresh: true,
+                                        });
+                                    }
+                                    Ok(Err(e)) => {
+                                        let _ = tx.send(AppEvent::WorldOpDone {
+                                            message: format!("World recovery failed: {e}"),
+                                            is_error: true,
+                                            refresh: false,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(AppEvent::WorldOpDone {
+                                            message: format!("World recovery panicked: {e}"),
+                                            is_error: true,
+                                            refresh: false,
+                                        });
                                     }
                                 }
-                                anyhow::Ok(count)
-                            })
-                            .await;
-                            match res {
-                                Ok(Ok(n)) => {
-                                    let _ = tx.send(AppEvent::Toast(
-                                        format!("Recovered staging state for {n} world(s)."),
-                                        false,
-                                    ));
-                                    let _ = tx.send(AppEvent::RefreshAll);
-                                }
-                                Ok(Err(e)) => {
-                                    let _ = tx.send(AppEvent::Toast(
-                                        format!("World recovery failed: {e}"),
-                                        true,
-                                    ));
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(AppEvent::Toast(
-                                        format!("World recovery panicked: {e}"),
-                                        true,
-                                    ));
-                                }
-                            }
-                        });
-                    }
+                            });
+                        }
+                    });
                 });
             });
             ui.add_space(6.0);
@@ -161,118 +183,175 @@ pub fn render_worlds(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                             {
                                 let _ = open::that(&w.path);
                             }
-                            if crate::security::has_interrupted_staging(Path::new(&w.path))
-                                && danger_button(ui, "Recover Staging", Vec2::new(124.0, 30.0), pal)
+                            ui.add_enabled_ui(!state.world_op_busy, |ui| {
+                                if crate::security::has_interrupted_staging(Path::new(&w.path))
+                                    && danger_button(
+                                        ui,
+                                        "Recover Staging",
+                                        Vec2::new(124.0, 30.0),
+                                        pal,
+                                    )
                                     .clicked()
-                            {
-                                let target_dir = std::path::PathBuf::from(&w.path);
-                                let name = w.level_name.clone();
-                                let tx = state.tx.clone();
-                                state.runtime.spawn(async move {
-                                    match tokio::task::spawn_blocking(move || {
-                                        crate::security::recover_interrupted_staging(&target_dir)
-                                    })
-                                    .await
-                                    {
-                                        Ok(Ok(true)) => {
-                                            let _ = tx.send(AppEvent::Toast(
-                                                format!(
-                                                    "Recovered interrupted staging for '{name}' (existing world preserved)."
-                                                ),
-                                                false,
-                                            ));
-                                            let _ = tx.send(AppEvent::RefreshAll);
-                                        }
-                                        Ok(Ok(false)) => {
-                                            let _ = tx.send(AppEvent::Toast(
-                                                format!("No staging recovery needed for '{name}'."),
-                                                false,
-                                            ));
-                                        }
-                                        Ok(Err(e)) => {
-                                            let _ = tx.send(AppEvent::Toast(
-                                                format!("Recovery failed: {e}"),
-                                                true,
-                                            ));
-                                        }
-                                        Err(e) => {
-                                            let _ = tx.send(AppEvent::Toast(
-                                                format!("Recovery task panicked: {e}"),
-                                                true,
-                                            ));
-                                        }
-                                    }
-                                });
-                            }
-                            if primary_button(ui, "Backup ZIP", Vec2::new(104.0, 30.0), pal)
-                                .clicked()
-                            {
-                                if let Some(dest) = rfd::FileDialog::new()
-                                    .set_file_name(format!("{}-backup.zip", w.folder_name))
-                                    .add_filter("ZIP Archive", &["zip"])
-                                    .save_file()
                                 {
-                                    match backup_world_zip(Path::new(&w.path), &dest) {
-                                        Ok(sz) => state.notify(
-                                            format!(
-                                                "Backed up {} ({:.1} KB)",
-                                                w.level_name,
-                                                sz as f64 / 1024.0
-                                            ),
-                                            false,
-                                        ),
-                                        Err(e) => state.notify(format!("Backup failed: {e}"), true),
-                                    }
-                                }
-                            }
-                            if secondary_button(ui, "Restore ZIP...", Vec2::new(112.0, 30.0), pal)
-                                .clicked()
-                            {
-                                if let Some(src_zip) = rfd::FileDialog::new()
-                                    .add_filter("ZIP Archive", &["zip"])
-                                    .pick_file()
-                                {
+                                    state.world_op_busy = true;
                                     let target_dir = std::path::PathBuf::from(&w.path);
                                     let name = w.level_name.clone();
                                     let tx = state.tx.clone();
-                                    state.notify(
-                                        format!("Restoring world '{}' safely...", name),
-                                        false,
-                                    );
                                     state.runtime.spawn(async move {
                                         match tokio::task::spawn_blocking(move || {
-                                            restore_world_zip(&src_zip, &target_dir)
+                                            crate::security::recover_interrupted_staging(
+                                                &target_dir,
+                                            )
                                         })
                                         .await
                                         {
-                                            Ok(Ok(n)) => {
-                                                let _ = tx.send(AppEvent::Toast(
-                                                    format!(
-                                                        "Restored world '{}' ({n} files).",
-                                                        name
+                                            Ok(Ok(true)) => {
+                                                let _ = tx.send(AppEvent::WorldOpDone {
+                                                    message: format!(
+                                                        "Recovered interrupted staging for '{name}' (existing world preserved)."
                                                     ),
-                                                    false,
-                                                ));
-                                                let _ = tx.send(AppEvent::RefreshAll);
+                                                    is_error: false,
+                                                    refresh: true,
+                                                });
+                                            }
+                                            Ok(Ok(false)) => {
+                                                let _ = tx.send(AppEvent::WorldOpDone {
+                                                    message: format!(
+                                                        "No staging recovery needed for '{name}'."
+                                                    ),
+                                                    is_error: false,
+                                                    refresh: false,
+                                                });
                                             }
                                             Ok(Err(e)) => {
-                                                let _ = tx.send(AppEvent::Toast(
-                                                    format!(
-                                                        "Restore failed (original kept intact): {e}"
-                                                    ),
-                                                    true,
-                                                ));
+                                                let _ = tx.send(AppEvent::WorldOpDone {
+                                                    message: format!("Recovery failed: {e}"),
+                                                    is_error: true,
+                                                    refresh: false,
+                                                });
                                             }
                                             Err(e) => {
-                                                let _ = tx.send(AppEvent::Toast(
-                                                    format!("Restore task panicked: {e}"),
-                                                    true,
-                                                ));
+                                                let _ = tx.send(AppEvent::WorldOpDone {
+                                                    message: format!("Recovery task panicked: {e}"),
+                                                    is_error: true,
+                                                    refresh: false,
+                                                });
                                             }
                                         }
                                     });
                                 }
-                            }
+                                if primary_button(ui, "Backup ZIP", Vec2::new(104.0, 30.0), pal)
+                                    .clicked()
+                                {
+                                    if let Some(dest) = rfd::FileDialog::new()
+                                        .set_file_name(format!("{}-backup.zip", w.folder_name))
+                                        .add_filter("ZIP Archive", &["zip"])
+                                        .save_file()
+                                    {
+                                        state.world_op_busy = true;
+                                        let src_dir = std::path::PathBuf::from(&w.path);
+                                        let name = w.level_name.clone();
+                                        let tx = state.tx.clone();
+                                        state.notify(
+                                            format!("Backing up world '{}'...", name),
+                                            false,
+                                        );
+                                        state.runtime.spawn(async move {
+                                            match tokio::task::spawn_blocking(move || {
+                                                backup_world_zip(&src_dir, &dest)
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(sz)) => {
+                                                    let _ = tx.send(AppEvent::WorldOpDone {
+                                                        message: format!(
+                                                            "Backed up '{}' ({:.1} KB).",
+                                                            name,
+                                                            sz as f64 / 1024.0
+                                                        ),
+                                                        is_error: false,
+                                                        refresh: false,
+                                                    });
+                                                }
+                                                Ok(Err(e)) => {
+                                                    let _ = tx.send(AppEvent::WorldOpDone {
+                                                        message: format!("Backup failed: {e}"),
+                                                        is_error: true,
+                                                        refresh: false,
+                                                    });
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx.send(AppEvent::WorldOpDone {
+                                                        message: format!(
+                                                            "Backup task panicked: {e}"
+                                                        ),
+                                                        is_error: true,
+                                                        refresh: false,
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                if secondary_button(
+                                    ui,
+                                    "Restore ZIP...",
+                                    Vec2::new(112.0, 30.0),
+                                    pal,
+                                )
+                                .clicked()
+                                {
+                                    if let Some(src_zip) = rfd::FileDialog::new()
+                                        .add_filter("ZIP Archive", &["zip"])
+                                        .pick_file()
+                                    {
+                                        state.world_op_busy = true;
+                                        let target_dir = std::path::PathBuf::from(&w.path);
+                                        let name = w.level_name.clone();
+                                        let tx = state.tx.clone();
+                                        state.notify(
+                                            format!("Restoring world '{}' safely...", name),
+                                            false,
+                                        );
+                                        state.runtime.spawn(async move {
+                                            match tokio::task::spawn_blocking(move || {
+                                                restore_world_zip(&src_zip, &target_dir)
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(n)) => {
+                                                    let _ = tx.send(AppEvent::WorldOpDone {
+                                                        message: format!(
+                                                            "Restored world '{}' ({n} files).",
+                                                            name
+                                                        ),
+                                                        is_error: false,
+                                                        refresh: true,
+                                                    });
+                                                }
+                                                Ok(Err(e)) => {
+                                                    let _ = tx.send(AppEvent::WorldOpDone {
+                                                        message: format!(
+                                                            "Restore failed (original kept intact): {e}"
+                                                        ),
+                                                        is_error: true,
+                                                        refresh: false,
+                                                    });
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx.send(AppEvent::WorldOpDone {
+                                                        message: format!(
+                                                            "Restore task panicked: {e}"
+                                                        ),
+                                                        is_error: true,
+                                                        refresh: false,
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            });
                         });
                     });
                 });

@@ -706,6 +706,8 @@ impl eframe::App for HgLauncherApp {
                             self.state.mod_dep_scan = None;
                             self.state.mod_update_result = None;
                             self.state.mod_update_error = None;
+                            self.state.pending_mod_profile_switch = None;
+                            self.state.renaming_mod_profile = None;
                             self.state.refresh_mod_profiles();
                             self.state.refresh_backup_entries();
                             self.state.refresh_selected_installation_context_async();
