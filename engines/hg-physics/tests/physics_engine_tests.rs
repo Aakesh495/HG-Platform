@@ -628,3 +628,172 @@ fn mounts_inside_hg_core_engine_and_bridges_hg_entity() {
     assert!(evs.contains(&"step"));
     assert!(evs.contains(&"close"));
 }
+
+#[test]
+fn multipoint_manifolds_exact_capsule_obb_spring_hinge_and_box_stack() {
+    use hg_physics::collide_shapes_manifold;
+
+    // 1. Multi-point contact manifolds (4 corners for flat Aabb-Aabb and Obb-Plane).
+    let box_s = Shape::Aabb {
+        half_extents: Vec3::splat(0.5),
+    };
+    let (_, _, c_aa) = collide_shapes_manifold(
+        box_s,
+        PhysicsTransform::IDENTITY,
+        box_s,
+        PhysicsTransform::new(Vec3::new(0.0, 0.9, 0.0), Quat::IDENTITY),
+    )
+    .expect("overlapping AABBs");
+    assert_eq!(c_aa, 4);
+
+    let obb_s = Shape::Obb {
+        half_extents: Vec3::splat(0.5),
+    };
+    let plane_s = Shape::Plane {
+        normal: Vec3::Y,
+        offset: 0.0,
+    };
+    let (_, _, c_op) = collide_shapes_manifold(
+        obb_s,
+        PhysicsTransform::new(Vec3::new(0.0, 0.45, 0.0), Quat::IDENTITY),
+        plane_s,
+        PhysicsTransform::IDENTITY,
+    )
+    .expect("flat OBB on plane");
+    assert_eq!(c_op, 4);
+
+    // 2. Exact mid-segment Capsule-OBB contact (small box tucked beside capsule at y=0.7 offset, far from endpoints ±3).
+    let long_cap = Shape::Capsule {
+        half_height: 3.0,
+        radius: 0.25,
+    };
+    let tiny_obb = Shape::Obb {
+        half_extents: Vec3::splat(0.1),
+    };
+    assert!(
+        collide_shapes_manifold(
+            long_cap,
+            PhysicsTransform::IDENTITY,
+            tiny_obb,
+            PhysicsTransform::new(Vec3::new(0.32, 0.7, 0.0), Quat::IDENTITY),
+        )
+        .is_some(),
+        "exact golden-section capsule-OBB must catch mid-segment contact"
+    );
+
+    // 3. Spring and Hinge constraints + warm-started 3-box resting stack.
+    let mut world = PhysicsWorld::new();
+    world.initialize().unwrap();
+    world.start().unwrap();
+    let ground = world
+        .add_body(RigidBodyDescriptor::static_at(Vec3::ZERO))
+        .unwrap();
+    world
+        .add_collider(ColliderDescriptor::new(ground, plane_s))
+        .unwrap();
+
+    // Spring suspends dynamic body beneath static anchor.
+    let anchor = world
+        .add_body(RigidBodyDescriptor::static_at(Vec3::new(10.0, 10.0, 0.0)))
+        .unwrap();
+    let bob = world
+        .add_body(RigidBodyDescriptor {
+            can_sleep: false,
+            ..RigidBodyDescriptor::dynamic_at(Vec3::new(10.0, 7.0, 0.0), 1.0)
+        })
+        .unwrap();
+    world
+        .add_constraint(
+            anchor,
+            bob,
+            ConstraintKind::Spring {
+                anchor_a: Vec3::ZERO,
+                anchor_b: Vec3::ZERO,
+                rest_length: 2.0,
+                stiffness: 60.0,
+                damping: 8.0,
+            },
+        )
+        .unwrap();
+
+    // Hinge keeps pendulum body attached to static pivot along Z axis.
+    let pivot = world
+        .add_body(RigidBodyDescriptor::static_at(Vec3::new(-10.0, 5.0, 0.0)))
+        .unwrap();
+    let arm = world
+        .add_body(RigidBodyDescriptor {
+            can_sleep: false,
+            angular_velocity: Vec3::new(1.5, 0.5, 1.0), // off-axis spin removed by hinge
+            ..RigidBodyDescriptor::dynamic_at(Vec3::new(-9.0, 5.0, 0.0), 1.0)
+        })
+        .unwrap();
+    world
+        .add_constraint(
+            pivot,
+            arm,
+            ConstraintKind::Hinge {
+                anchor_a: Vec3::ZERO,
+                anchor_b: Vec3::new(-1.0, 0.0, 0.0),
+                axis_a: Vec3::Z,
+                axis_b: Vec3::Z,
+            },
+        )
+        .unwrap();
+
+    // 3-box vertical stack with warm-starting.
+    let mut stack = Vec::new();
+    for i in 0..3 {
+        let b = world
+            .add_body(RigidBodyDescriptor::dynamic_at(
+                Vec3::new(0.0, 0.5 + i as f64 * 1.01, 0.0),
+                1.0,
+            ))
+            .unwrap();
+        world
+            .add_collider(
+                ColliderDescriptor::new(
+                    b,
+                    Shape::Aabb {
+                        half_extents: Vec3::splat(0.5),
+                    },
+                )
+                .with_material(PhysicsMaterial::new(0.0, 0.8).unwrap()),
+            )
+            .unwrap();
+        stack.push(b);
+    }
+
+    for _ in 0..180 {
+        world.step_fixed(1.0 / 60.0);
+    }
+
+    // Spring bob stayed bounded near rest length (~2.16m with 1kg under 9.81/60).
+    let spring_dist = world
+        .body(bob)
+        .unwrap()
+        .position
+        .distance(Vec3::new(10.0, 10.0, 0.0));
+    assert!(spring_dist > 1.5 && spring_dist < 3.0);
+
+    // Hinge arm stayed aligned and off-axis angular velocity was suppressed.
+    let arm_b = world.body(arm).unwrap();
+    assert!(arm_b.position.distance(Vec3::new(-10.0, 5.0, 0.0)) < 1.25);
+    assert!(arm_b.angular_velocity.x.abs() < 0.05);
+    assert!(arm_b.angular_velocity.y.abs() < 0.05);
+
+    // Box stack stayed upright and above ground without interpenetration explosion.
+    let y0 = world.body(stack[0]).unwrap().position.y;
+    let y1 = world.body(stack[1]).unwrap().position.y;
+    let y2 = world.body(stack[2]).unwrap().position.y;
+    assert!(y0 > 0.4 && y0 < 0.65);
+    assert!(y1 > y0 + 0.85 && y1 < y0 + 1.15);
+    assert!(y2 > y1 + 0.85 && y2 < y1 + 1.15);
+
+    // BVH raycast hits top box cleanly.
+    let ray = Ray::new(Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, -1.0, 0.0)).unwrap();
+    let hit = world
+        .raycast(ray, 20.0, QueryFilter::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.body, stack[2]);
+}

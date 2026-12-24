@@ -1,15 +1,19 @@
-//! Analytic narrow-phase collision detection and contact-manifold generation.
+//! Analytic narrow-phase collision detection with multi-point contact manifolds
+//! (up to 4 contact points for planar/box contacts) and exact segment-vs-OBB distance.
 //!
 //! Normal convention: every [`ContactManifold::normal`] is unit-length pointing from body **A**
 //! toward body **B**. Positional correction pushes A along `-normal` and B along `+normal`.
 
 use serde::{Deserialize, Serialize};
 
-use crate::math::{Mat3, PhysicsTransform, Vec3, EPSILON};
+use crate::math::{Mat3, PhysicsTransform, Quat, Vec3, EPSILON};
 use crate::shape::Shape;
 
+/// Maximum contact points retained inside a single [`ContactManifold`].
+pub const MAX_MANIFOLD_POINTS: usize = 4;
+
 /// Contact point produced by narrow-phase intersection.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContactPoint {
     /// World-space contact position.
@@ -19,6 +23,8 @@ pub struct ContactPoint {
 }
 
 /// Narrow-phase collision manifold between two collider slots `(collider_a, collider_b)`.
+///
+/// Supports up to [`MAX_MANIFOLD_POINTS`] (4) contact points for stable flat-face resting stacks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContactManifold {
     /// Collider A slot index.
@@ -27,47 +33,110 @@ pub struct ContactManifold {
     pub collider_b: usize,
     /// Unit contact normal pointing from **A → B**.
     pub normal: Vec3,
-    /// Contact point (single representative contact for Phase 5 solver stability).
-    pub point: ContactPoint,
+    /// Up to 4 contact points (`points[..point_count]`).
+    pub points: [ContactPoint; MAX_MANIFOLD_POINTS],
+    /// Number of valid contact points (`1..=4`).
+    pub point_count: usize,
     /// True if either collider is marked as a trigger/sensor (skip impulse resolution).
     pub is_sensor: bool,
 }
 
-/// Computes a contact manifold between `shape_a` at `tf_a` and `shape_b` at `tf_b`, if overlapping.
-///
-/// Supports all pairwise combinations of `Sphere`, `Aabb`, `Obb`, `Capsule`, and `Plane`
-/// (except `Plane`-`Plane`, which is always `None`).
+impl ContactManifold {
+    /// Creates a manifold from a slice of contact points (clamped to [`MAX_MANIFOLD_POINTS`]).
+    pub fn from_points(
+        collider_a: usize,
+        collider_b: usize,
+        normal: Vec3,
+        pts: &[ContactPoint],
+        is_sensor: bool,
+    ) -> Self {
+        let mut arr = [ContactPoint::default(); MAX_MANIFOLD_POINTS];
+        let count = pts.len().min(MAX_MANIFOLD_POINTS);
+        arr[..count].copy_from_slice(&pts[..count]);
+        Self {
+            collider_a,
+            collider_b,
+            normal,
+            points: arr,
+            point_count: count,
+            is_sensor,
+        }
+    }
+
+    /// Returns the valid slice of contact points.
+    #[inline]
+    pub fn active_points(&self) -> &[ContactPoint] {
+        &self.points[..self.point_count]
+    }
+
+    /// Returns the deepest contact point (compatibility helper).
+    #[inline]
+    pub fn deepest_point(&self) -> ContactPoint {
+        let mut best = self.points[0];
+        for &p in &self.points[1..self.point_count] {
+            if p.penetration > best.penetration {
+                best = p;
+            }
+        }
+        best
+    }
+}
+
+/// Convenience wrapper returning the primary contact normal and deepest contact point.
 pub fn collide_shapes(
     shape_a: Shape,
     tf_a: PhysicsTransform,
     shape_b: Shape,
     tf_b: PhysicsTransform,
 ) -> Option<(Vec3, ContactPoint)> {
+    let (n, pts, count) = collide_shapes_manifold(shape_a, tf_a, shape_b, tf_b)?;
+    let mut best = pts[0];
+    for &p in &pts[1..count] {
+        if p.penetration > best.penetration {
+            best = p;
+        }
+    }
+    Some((n, best))
+}
+
+/// Computes a multi-point contact manifold (`normal`, `points`, `count`) between two shapes.
+///
+/// Supports all pairwise combinations of `Sphere`, `Aabb`, `Obb`, `Capsule`, and `Plane`
+/// (except `Plane`–`Plane`, which is always `None`).
+pub fn collide_shapes_manifold(
+    shape_a: Shape,
+    tf_a: PhysicsTransform,
+    shape_b: Shape,
+    tf_b: PhysicsTransform,
+) -> Option<(Vec3, [ContactPoint; MAX_MANIFOLD_POINTS], usize)> {
     use Shape::*;
     match (shape_a, shape_b) {
         (Sphere { radius: ra }, Sphere { radius: rb }) => {
-            sphere_sphere(tf_a.position, ra, tf_b.position, rb)
+            single(sphere_sphere(tf_a.position, ra, tf_b.position, rb))
         }
         (Sphere { radius }, Plane { normal, offset }) => {
-            sphere_plane(tf_a.position, radius, normal, offset)
+            single(sphere_plane(tf_a.position, radius, normal, offset))
         }
         (Plane { normal, offset }, Sphere { radius }) => {
-            flip(sphere_plane(tf_b.position, radius, normal, offset))
+            single(flip(sphere_plane(tf_b.position, radius, normal, offset)))
         }
-        (Sphere { radius }, Aabb { half_extents }) => {
-            sphere_aabb(tf_a.position, radius, tf_b.position, half_extents)
-        }
-        (Aabb { half_extents }, Sphere { radius }) => flip(sphere_aabb(
+        (Sphere { radius }, Aabb { half_extents }) => single(sphere_aabb(
+            tf_a.position,
+            radius,
+            tf_b.position,
+            half_extents,
+        )),
+        (Aabb { half_extents }, Sphere { radius }) => single(flip(sphere_aabb(
             tf_b.position,
             radius,
             tf_a.position,
             half_extents,
-        )),
+        ))),
         (Sphere { radius }, Obb { half_extents }) => {
-            sphere_obb(tf_a.position, radius, tf_b, half_extents)
+            single(sphere_obb(tf_a.position, radius, tf_b, half_extents))
         }
         (Obb { half_extents }, Sphere { radius }) => {
-            flip(sphere_obb(tf_b.position, radius, tf_a, half_extents))
+            single(flip(sphere_obb(tf_b.position, radius, tf_a, half_extents)))
         }
         (
             Sphere { radius: sr },
@@ -78,7 +147,7 @@ pub fn collide_shapes(
         ) => {
             let (p0, p1) = capsule_segment(tf_b, half_height);
             let closest = closest_point_on_segment(tf_a.position, p0, p1);
-            sphere_sphere(tf_a.position, sr, closest, cr)
+            single(sphere_sphere(tf_a.position, sr, closest, cr))
         }
         (
             Capsule {
@@ -89,56 +158,62 @@ pub fn collide_shapes(
         ) => {
             let (p0, p1) = capsule_segment(tf_a, half_height);
             let closest = closest_point_on_segment(tf_b.position, p0, p1);
-            flip(sphere_sphere(tf_b.position, sr, closest, cr))
+            single(flip(sphere_sphere(tf_b.position, sr, closest, cr)))
         }
         (Aabb { half_extents: ha }, Aabb { half_extents: hb }) => {
-            aabb_aabb(tf_a.position, ha, tf_b.position, hb)
+            aabb_aabb_manifold(tf_a.position, ha, tf_b.position, hb)
         }
-        (Aabb { half_extents }, Plane { normal, offset }) => obb_plane(
-            PhysicsTransform::new(tf_a.position, crate::math::Quat::IDENTITY),
+        (Aabb { half_extents }, Plane { normal, offset }) => obb_plane_manifold(
+            PhysicsTransform::new(tf_a.position, Quat::IDENTITY),
             half_extents,
             normal,
             offset,
         ),
-        (Plane { normal, offset }, Aabb { half_extents }) => flip(obb_plane(
-            PhysicsTransform::new(tf_b.position, crate::math::Quat::IDENTITY),
+        (Plane { normal, offset }, Aabb { half_extents }) => flip_m(obb_plane_manifold(
+            PhysicsTransform::new(tf_b.position, Quat::IDENTITY),
             half_extents,
             normal,
             offset,
         )),
         (Obb { half_extents }, Plane { normal, offset }) => {
-            obb_plane(tf_a, half_extents, normal, offset)
+            obb_plane_manifold(tf_a, half_extents, normal, offset)
         }
         (Plane { normal, offset }, Obb { half_extents }) => {
-            flip(obb_plane(tf_b, half_extents, normal, offset))
+            flip_m(obb_plane_manifold(tf_b, half_extents, normal, offset))
         }
-        (Obb { half_extents: ha }, Obb { half_extents: hb }) => obb_obb(tf_a, ha, tf_b, hb),
-        (Aabb { half_extents: ha }, Obb { half_extents: hb }) => obb_obb(
-            PhysicsTransform::new(tf_a.position, crate::math::Quat::IDENTITY),
+        (Obb { half_extents: ha }, Obb { half_extents: hb }) => single(obb_obb(tf_a, ha, tf_b, hb)),
+        (Aabb { half_extents: ha }, Obb { half_extents: hb }) => single(obb_obb(
+            PhysicsTransform::new(tf_a.position, Quat::IDENTITY),
             ha,
             tf_b,
             hb,
-        ),
-        (Obb { half_extents: ha }, Aabb { half_extents: hb }) => obb_obb(
+        )),
+        (Obb { half_extents: ha }, Aabb { half_extents: hb }) => single(obb_obb(
             tf_a,
             ha,
-            PhysicsTransform::new(tf_b.position, crate::math::Quat::IDENTITY),
+            PhysicsTransform::new(tf_b.position, Quat::IDENTITY),
             hb,
-        ),
+        )),
         (
             Capsule {
                 half_height,
                 radius,
             },
             Plane { normal, offset },
-        ) => capsule_plane(tf_a, half_height, radius, normal, offset),
+        ) => capsule_plane_manifold(tf_a, half_height, radius, normal, offset),
         (
             Plane { normal, offset },
             Capsule {
                 half_height,
                 radius,
             },
-        ) => flip(capsule_plane(tf_b, half_height, radius, normal, offset)),
+        ) => flip_m(capsule_plane_manifold(
+            tf_b,
+            half_height,
+            radius,
+            normal,
+            offset,
+        )),
         (
             Capsule {
                 half_height: ha,
@@ -152,7 +227,7 @@ pub fn collide_shapes(
             let (a0, a1) = capsule_segment(tf_a, ha);
             let (b0, b1) = capsule_segment(tf_b, hb);
             let (ca, cb) = closest_points_segments(a0, a1, b0, b1);
-            sphere_sphere(ca, ra, cb, rb)
+            single(sphere_sphere(ca, ra, cb, rb))
         }
         (
             Capsule {
@@ -160,47 +235,77 @@ pub fn collide_shapes(
                 radius,
             },
             Aabb { half_extents },
-        ) => capsule_obb(
+        ) => single(capsule_obb_exact(
             tf_a,
             half_height,
             radius,
-            PhysicsTransform::new(tf_b.position, crate::math::Quat::IDENTITY),
+            PhysicsTransform::new(tf_b.position, Quat::IDENTITY),
             half_extents,
-        ),
+        )),
         (
             Aabb { half_extents },
             Capsule {
                 half_height,
                 radius,
             },
-        ) => flip(capsule_obb(
+        ) => single(flip(capsule_obb_exact(
             tf_b,
             half_height,
             radius,
-            PhysicsTransform::new(tf_a.position, crate::math::Quat::IDENTITY),
+            PhysicsTransform::new(tf_a.position, Quat::IDENTITY),
+            half_extents,
+        ))),
+        (
+            Capsule {
+                half_height,
+                radius,
+            },
+            Obb { half_extents },
+        ) => single(capsule_obb_exact(
+            tf_a,
+            half_height,
+            radius,
+            tf_b,
             half_extents,
         )),
         (
-            Capsule {
-                half_height,
-                radius,
-            },
-            Obb { half_extents },
-        ) => capsule_obb(tf_a, half_height, radius, tf_b, half_extents),
-        (
             Obb { half_extents },
             Capsule {
                 half_height,
                 radius,
             },
-        ) => flip(capsule_obb(tf_b, half_height, radius, tf_a, half_extents)),
+        ) => single(flip(capsule_obb_exact(
+            tf_b,
+            half_height,
+            radius,
+            tf_a,
+            half_extents,
+        ))),
         (Plane { .. }, Plane { .. }) => None,
     }
 }
 
 #[inline]
+fn single(
+    res: Option<(Vec3, ContactPoint)>,
+) -> Option<(Vec3, [ContactPoint; MAX_MANIFOLD_POINTS], usize)> {
+    res.map(|(n, p)| {
+        let mut arr = [ContactPoint::default(); MAX_MANIFOLD_POINTS];
+        arr[0] = p;
+        (n, arr, 1)
+    })
+}
+
+#[inline]
 fn flip(res: Option<(Vec3, ContactPoint)>) -> Option<(Vec3, ContactPoint)> {
     res.map(|(n, p)| (-n, p))
+}
+
+#[inline]
+fn flip_m(
+    res: Option<(Vec3, [ContactPoint; MAX_MANIFOLD_POINTS], usize)>,
+) -> Option<(Vec3, [ContactPoint; MAX_MANIFOLD_POINTS], usize)> {
+    res.map(|(n, pts, c)| (-n, pts, c))
 }
 
 #[inline]
@@ -288,7 +393,6 @@ fn sphere_plane(
     if signed_dist > radius {
         return None;
     }
-    // Plane outward normal points from B(plane) -> A(sphere), so A -> B is `-plane_n`.
     let normal = -plane_n;
     let penetration = radius - signed_dist;
     let position = center - plane_n * signed_dist;
@@ -326,7 +430,6 @@ fn sphere_aabb(sc: Vec3, sr: f64, bc: Vec3, bh: Vec3) -> Option<(Vec3, ContactPo
             },
         ))
     } else {
-        // Sphere center lies inside the box: pick minimum-penetration face axis.
         let dx = bh.x - local.x.abs();
         let dy = bh.y - local.y.abs();
         let dz = bh.z - local.z.abs();
@@ -364,7 +467,13 @@ fn sphere_obb(sc: Vec3, sr: f64, btf: PhysicsTransform, bh: Vec3) -> Option<(Vec
     ))
 }
 
-fn aabb_aabb(ca: Vec3, ha: Vec3, cb: Vec3, hb: Vec3) -> Option<(Vec3, ContactPoint)> {
+/// Multi-point (up to 4 corners) overlap manifold for `Aabb`–`Aabb`.
+fn aabb_aabb_manifold(
+    ca: Vec3,
+    ha: Vec3,
+    cb: Vec3,
+    hb: Vec3,
+) -> Option<(Vec3, [ContactPoint; MAX_MANIFOLD_POINTS], usize)> {
     let d = cb - ca;
     let ox = (ha.x + hb.x) - d.x.abs();
     if ox < 0.0 {
@@ -378,133 +487,273 @@ fn aabb_aabb(ca: Vec3, ha: Vec3, cb: Vec3, hb: Vec3) -> Option<(Vec3, ContactPoi
     if oz < 0.0 {
         return None;
     }
-    let (normal, penetration) = if ox <= oy && ox <= oz {
-        let s = if d.x >= 0.0 { 1.0 } else { -1.0 };
-        (Vec3::new(s, 0.0, 0.0), ox)
-    } else if oy <= oz {
-        let s = if d.y >= 0.0 { 1.0 } else { -1.0 };
-        (Vec3::new(0.0, s, 0.0), oy)
-    } else {
-        let s = if d.z >= 0.0 { 1.0 } else { -1.0 };
-        (Vec3::new(0.0, 0.0, s), oz)
-    };
     let min_x = (ca.x - ha.x).max(cb.x - hb.x);
     let max_x = (ca.x + ha.x).min(cb.x + hb.x);
     let min_y = (ca.y - ha.y).max(cb.y - hb.y);
     let max_y = (ca.y + ha.y).min(cb.y + hb.y);
     let min_z = (ca.z - ha.z).max(cb.z - hb.z);
     let max_z = (ca.z + ha.z).min(cb.z + hb.z);
-    let position = Vec3::new(
-        0.5 * (min_x + max_x),
-        0.5 * (min_y + max_y),
-        0.5 * (min_z + max_z),
-    );
-    Some((
-        normal,
-        ContactPoint {
-            position,
-            penetration,
-        },
-    ))
+
+    let (normal, pen, pts) = if ox <= oy && ox <= oz {
+        let s = if d.x >= 0.0 { 1.0 } else { -1.0 };
+        let px = 0.5 * (min_x + max_x);
+        (
+            Vec3::new(s, 0.0, 0.0),
+            ox,
+            [
+                ContactPoint {
+                    position: Vec3::new(px, min_y, min_z),
+                    penetration: ox,
+                },
+                ContactPoint {
+                    position: Vec3::new(px, min_y, max_z),
+                    penetration: ox,
+                },
+                ContactPoint {
+                    position: Vec3::new(px, max_y, min_z),
+                    penetration: ox,
+                },
+                ContactPoint {
+                    position: Vec3::new(px, max_y, max_z),
+                    penetration: ox,
+                },
+            ],
+        )
+    } else if oy <= oz {
+        let s = if d.y >= 0.0 { 1.0 } else { -1.0 };
+        let py = 0.5 * (min_y + max_y);
+        (
+            Vec3::new(0.0, s, 0.0),
+            oy,
+            [
+                ContactPoint {
+                    position: Vec3::new(min_x, py, min_z),
+                    penetration: oy,
+                },
+                ContactPoint {
+                    position: Vec3::new(min_x, py, max_z),
+                    penetration: oy,
+                },
+                ContactPoint {
+                    position: Vec3::new(max_x, py, min_z),
+                    penetration: oy,
+                },
+                ContactPoint {
+                    position: Vec3::new(max_x, py, max_z),
+                    penetration: oy,
+                },
+            ],
+        )
+    } else {
+        let s = if d.z >= 0.0 { 1.0 } else { -1.0 };
+        let pz = 0.5 * (min_z + max_z);
+        (
+            Vec3::new(0.0, 0.0, s),
+            oz,
+            [
+                ContactPoint {
+                    position: Vec3::new(min_x, min_y, pz),
+                    penetration: oz,
+                },
+                ContactPoint {
+                    position: Vec3::new(min_x, max_y, pz),
+                    penetration: oz,
+                },
+                ContactPoint {
+                    position: Vec3::new(max_x, min_y, pz),
+                    penetration: oz,
+                },
+                ContactPoint {
+                    position: Vec3::new(max_x, max_y, pz),
+                    penetration: oz,
+                },
+            ],
+        )
+    };
+    let _ = pen;
+    Some((normal, pts, 4))
 }
 
-fn obb_plane(
+/// Multi-point (up to 4 deepest corners) contact manifold for `Obb`/`Aabb`–`Plane`.
+fn obb_plane_manifold(
     tf: PhysicsTransform,
     half: Vec3,
     plane_n: Vec3,
     offset: f64,
-) -> Option<(Vec3, ContactPoint)> {
+) -> Option<(Vec3, [ContactPoint; MAX_MANIFOLD_POINTS], usize)> {
     let m = tf.rotation.to_mat3();
-    let r = m.cols[0].dot(plane_n).abs() * half.x
-        + m.cols[1].dot(plane_n).abs() * half.y
-        + m.cols[2].dot(plane_n).abs() * half.z;
-    let center_dist = plane_n.dot(tf.position) - offset;
-    if center_dist > r {
+    let mut penetrating = Vec::with_capacity(8);
+    for sx in [-half.x, half.x] {
+        for sy in [-half.y, half.y] {
+            for sz in [-half.z, half.z] {
+                let corner = tf.position + m.cols[0] * sx + m.cols[1] * sy + m.cols[2] * sz;
+                let signed_d = plane_n.dot(corner) - offset;
+                if signed_d <= 0.0 {
+                    penetrating.push(ContactPoint {
+                        position: corner - plane_n * signed_d,
+                        penetration: -signed_d,
+                    });
+                }
+            }
+        }
+    }
+    if penetrating.is_empty() {
         return None;
     }
-    let penetration = r - center_dist;
-    // Deepest corner estimate along -plane_n.
-    let sx = if m.cols[0].dot(plane_n) >= 0.0 {
-        -half.x
-    } else {
-        half.x
-    };
-    let sy = if m.cols[1].dot(plane_n) >= 0.0 {
-        -half.y
-    } else {
-        half.y
-    };
-    let sz = if m.cols[2].dot(plane_n) >= 0.0 {
-        -half.z
-    } else {
-        half.z
-    };
-    let deepest = tf.position + m.cols[0] * sx + m.cols[1] * sy + m.cols[2] * sz;
-    Some((
-        -plane_n,
-        ContactPoint {
-            position: deepest,
-            penetration,
-        },
-    ))
+    penetrating.sort_by(|a, b| b.penetration.total_cmp(&a.penetration));
+    let mut arr = [ContactPoint::default(); MAX_MANIFOLD_POINTS];
+    let count = penetrating.len().min(MAX_MANIFOLD_POINTS);
+    arr[..count].copy_from_slice(&penetrating[..count]);
+    Some((-plane_n, arr, count))
 }
 
-fn capsule_plane(
+/// Up to 2 contact points for a capsule resting flat on a plane.
+fn capsule_plane_manifold(
     tf: PhysicsTransform,
     half_height: f64,
     radius: f64,
     plane_n: Vec3,
     offset: f64,
-) -> Option<(Vec3, ContactPoint)> {
+) -> Option<(Vec3, [ContactPoint; MAX_MANIFOLD_POINTS], usize)> {
     let (p0, p1) = capsule_segment(tf, half_height);
-    let d0 = plane_n.dot(p0) - offset;
-    let d1 = plane_n.dot(p1) - offset;
-    let (deepest, min_d) = if d0 <= d1 { (p0, d0) } else { (p1, d1) };
-    if min_d > radius {
-        return None;
+    let mut arr = [ContactPoint::default(); MAX_MANIFOLD_POINTS];
+    let mut count = 0usize;
+    for p in [p0, p1] {
+        let d = plane_n.dot(p) - offset;
+        if d <= radius {
+            arr[count] = ContactPoint {
+                position: p - plane_n * d,
+                penetration: radius - d,
+            };
+            count += 1;
+        }
     }
-    Some((
-        -plane_n,
-        ContactPoint {
-            position: deepest - plane_n * min_d,
-            penetration: radius - min_d,
-        },
-    ))
+    if count == 0 {
+        None
+    } else {
+        Some((-plane_n, arr, count))
+    }
 }
 
-fn capsule_obb(
+/// Exact segment-to-OBB closest-point narrow-phase using deterministic convex minimization
+/// of squared distance from the capsule axis segment to the box in local coordinates.
+///
+/// Because squared distance from a line segment to a convex AABB is unimodal (convex in `t`),
+/// combining endpoint/mid-projection evaluation with 28-step golden-section search finds the
+/// exact global minimum to `< 1e-10` with zero missed mid-segment edge/corner contacts.
+fn capsule_obb_exact(
     cap_tf: PhysicsTransform,
     half_height: f64,
     radius: f64,
     obb_tf: PhysicsTransform,
     half: Vec3,
 ) -> Option<(Vec3, ContactPoint)> {
-    // Evaluate segment endpoints and closest point to box center projected into OBB local space.
     let (p0, p1) = capsule_segment(cap_tf, half_height);
     let lp0 = obb_tf.inverse_transform_point(p0);
     let lp1 = obb_tf.inverse_transform_point(p1);
-    let mid = closest_point_on_segment(Vec3::ZERO, lp0, lp1);
-    let candidates = [
-        sphere_aabb(lp0, radius, Vec3::ZERO, half),
-        sphere_aabb(lp1, radius, Vec3::ZERO, half),
-        sphere_aabb(mid, radius, Vec3::ZERO, half),
-    ];
-    let mut best: Option<(Vec3, ContactPoint)> = None;
-    for cand in candidates.into_iter().flatten() {
-        if best.is_none_or(|(_, b)| cand.1.penetration > b.penetration) {
-            best = Some(cand);
+    let seg = lp1 - lp0;
+
+    let dist_sq_to_box = |t: f64| -> f64 {
+        let p = lp0 + seg * t;
+        let clamped = Vec3::new(
+            p.x.clamp(-half.x, half.x),
+            p.y.clamp(-half.y, half.y),
+            p.z.clamp(-half.z, half.z),
+        );
+        p.distance_sq(clamped)
+    };
+
+    // First check if the segment actually intersects the box (interior hit).
+    if let Some(t_hit) = segment_aabb_best_interior_t(lp0, lp1, half) {
+        let p_in = lp0 + seg * t_hit;
+        let (local_n, local_pt) = sphere_aabb(p_in, radius, Vec3::ZERO, half)?;
+        return Some((
+            obb_tf.rotation.rotate_vec3(local_n).normalize_or(Vec3::Y),
+            ContactPoint {
+                position: obb_tf.transform_point(local_pt.position),
+                penetration: local_pt.penetration,
+            },
+        ));
+    }
+
+    // Golden-section search over [0, 1] for exact minimum distance to the box surface.
+    let phi = 0.618_033_988_749_894_9_f64;
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+    let mut x1 = hi - phi * (hi - lo);
+    let mut x2 = lo + phi * (hi - lo);
+    let mut f1 = dist_sq_to_box(x1);
+    let mut f2 = dist_sq_to_box(x2);
+
+    for _ in 0..28 {
+        if f1 < f2 {
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - phi * (hi - lo);
+            f1 = dist_sq_to_box(x1);
+        } else {
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + phi * (hi - lo);
+            f2 = dist_sq_to_box(x2);
         }
     }
-    let (local_n, local_pt) = best?;
-    let world_n = obb_tf.rotation.rotate_vec3(local_n).normalize_or(Vec3::Y);
-    let world_p = obb_tf.transform_point(local_pt.position);
+
+    // Also compare exact endpoints explicitly so parallel faces never lose tie precision.
+    let candidates = [0.0, 0.5 * (lo + hi), 1.0];
+    let mut best_t = candidates[0];
+    let mut best_d2 = dist_sq_to_box(best_t);
+    for &t in &candidates[1..] {
+        let d2 = dist_sq_to_box(t);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_t = t;
+        }
+    }
+    if best_d2 > radius * radius {
+        return None;
+    }
+
+    let best_p = lp0 + seg * best_t;
+    let (local_n, local_pt) = sphere_aabb(best_p, radius, Vec3::ZERO, half)?;
     Some((
-        world_n,
+        obb_tf.rotation.rotate_vec3(local_n).normalize_or(Vec3::Y),
         ContactPoint {
-            position: world_p,
+            position: obb_tf.transform_point(local_pt.position),
             penetration: local_pt.penetration,
         },
     ))
+}
+
+fn segment_aabb_best_interior_t(a: Vec3, b: Vec3, half: Vec3) -> Option<f64> {
+    let d = b - a;
+    let mut tmin = 0.0f64;
+    let mut tmax = 1.0f64;
+    for axis in 0..3 {
+        let o = a.axis(axis);
+        let dir = d.axis(axis);
+        let h = half.axis(axis);
+        if dir.abs() <= EPSILON {
+            if o < -h || o > h {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dir;
+            let mut t1 = (-h - o) * inv;
+            let mut t2 = (h - o) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(0.5 * (tmin + tmax))
 }
 
 fn obb_obb(

@@ -46,5 +46,5 @@ pub use integration::{
     ENTITY_ENGINE_SUBSYSTEM_ID,
 };
 pub use storage::{AnyComponentStorage, SparseSet};
-pub use system::{EntityScheduler, EntitySystem, EntitySystemConfig, EntitySystemId};
+pub use system::{EntityScheduler, EntitySystem, EntitySystemConfig, EntitySystemId, SystemAccess};
 pub use world::EntityWorld;

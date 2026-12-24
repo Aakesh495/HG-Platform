@@ -1,5 +1,6 @@
 //! Deterministic sequential system registration, topological ordering, and execution metrics.
 
+use std::any::TypeId;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fmt;
@@ -51,11 +52,65 @@ impl Default for EntitySystemConfig {
     }
 }
 
+/// Component read/write access declaration used by [`EntityScheduler::parallel_batches`]
+/// to group conflict-free systems into safe deterministic execution waves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemAccess {
+    /// Component types read immutably by this system.
+    pub reads: HashSet<TypeId>,
+    /// Component types mutated exclusively by this system.
+    pub writes: HashSet<TypeId>,
+    /// If `true`, the system requires exclusive world access (conflicts with every other system).
+    pub exclusive_world: bool,
+}
+
+impl SystemAccess {
+    /// Conservative default requiring exclusive world access.
+    pub fn exclusive() -> Self {
+        Self {
+            reads: HashSet::new(),
+            writes: HashSet::new(),
+            exclusive_world: true,
+        }
+    }
+
+    /// Creates a non-exclusive access set ready for explicit `read::<T>()` / `write::<T>()` declarations.
+    pub fn empty() -> Self {
+        Self {
+            reads: HashSet::new(),
+            writes: HashSet::new(),
+            exclusive_world: false,
+        }
+    }
+
+    /// Declares an immutable read of component `T`.
+    pub fn read<T: 'static>(mut self) -> Self {
+        self.reads.insert(TypeId::of::<T>());
+        self
+    }
+
+    /// Declares an exclusive mutable write of component `T`.
+    pub fn write<T: 'static>(mut self) -> Self {
+        self.writes.insert(TypeId::of::<T>());
+        self
+    }
+
+    /// Returns `true` if `self` and `other` have any write-write or read-write conflict.
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        if self.exclusive_world || other.exclusive_world {
+            return true;
+        }
+        self.writes
+            .iter()
+            .any(|t| other.writes.contains(t) || other.reads.contains(t))
+            || other.writes.iter().any(|t| self.reads.contains(t))
+    }
+}
+
 /// Modular system executed deterministically against an [`EntityWorld`].
 ///
-/// Parallel mutable execution is intentionally deferred until an explicit component
-/// access-conflict declaration model is introduced; sequential topological execution
-/// guarantees determinism and zero data races.
+/// Systems that override [`Self::access`] with disjoint read/write sets can be grouped into
+/// safe parallel execution waves via [`EntityScheduler::parallel_batches`].
 pub trait EntitySystem: Send + 'static {
     /// Unique identifier for this system.
     fn id(&self) -> EntitySystemId;
@@ -63,6 +118,11 @@ pub trait EntitySystem: Send + 'static {
     /// Other system IDs that must run before this system.
     fn dependencies(&self) -> &'static [EntitySystemId] {
         &[]
+    }
+
+    /// Component read/write access declaration (defaults to conservative [`SystemAccess::exclusive`]).
+    fn access(&self) -> SystemAccess {
+        SystemAccess::exclusive()
     }
 
     /// Default scheduling configuration.
@@ -319,6 +379,58 @@ impl EntityScheduler {
     /// Returns the most recent full tick duration in microseconds.
     pub const fn last_tick_us(&self) -> u64 {
         self.last_tick_us
+    }
+
+    /// Computes deterministic, conflict-free execution waves honoring both explicit system
+    /// dependencies and [`SystemAccess`] read/write conflicts. Systems in the same batch share
+    /// no conflicting component writes and may safely execute in parallel on future workers.
+    pub fn parallel_batches(&mut self) -> EntityResult<Vec<Vec<EntitySystemId>>> {
+        if self.execution_order.len() != self.systems.len() {
+            self.resolve_order()?;
+        }
+        let accesses: Vec<SystemAccess> = self.systems.iter().map(|s| s.system.access()).collect();
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        let mut batch_of: HashMap<EntitySystemId, usize> = HashMap::new();
+
+        for &sys_idx in &self.execution_order {
+            if !self.systems[sys_idx].config.enabled {
+                continue;
+            }
+            let mut min_batch = 0usize;
+            for dep in self.systems[sys_idx].system.dependencies() {
+                if let Some(&b) = batch_of.get(dep) {
+                    min_batch = min_batch.max(b + 1);
+                }
+            }
+            let sys_access = &accesses[sys_idx];
+            let mut placed = None;
+            for (b_idx, batch) in batches.iter_mut().enumerate().skip(min_batch) {
+                let conflict = batch
+                    .iter()
+                    .any(|&other| sys_access.conflicts_with(&accesses[other]));
+                if !conflict {
+                    batch.push(sys_idx);
+                    placed = Some(b_idx);
+                    break;
+                }
+            }
+            let final_batch = if let Some(b_idx) = placed {
+                b_idx
+            } else {
+                while batches.len() < min_batch {
+                    batches.push(Vec::new());
+                }
+                batches.push(vec![sys_idx]);
+                batches.len() - 1
+            };
+            batch_of.insert(self.systems[sys_idx].id, final_batch);
+        }
+
+        Ok(batches
+            .into_iter()
+            .filter(|b| !b.is_empty())
+            .map(|b| b.into_iter().map(|i| self.systems[i].id).collect())
+            .collect())
     }
 
     /// Exports structured per-system timing snapshots.

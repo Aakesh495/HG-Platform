@@ -1,0 +1,17 @@
+[package]
+name = "hg-graphics"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+authors.workspace = true
+description = "HG Graphics Engine — backend-agnostic rendering pipeline, debug wireframe, and headless backend for HG Platform"
+
+[dependencies]
+hg-core = { path = "../hg-core" }
+hg-performance = { path = "../hg-performance" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

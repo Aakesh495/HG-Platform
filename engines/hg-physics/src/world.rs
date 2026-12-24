@@ -11,17 +11,18 @@ use crate::body::{
     BodyId, BodyKind, PhysicsMaterial, PhysicsWorldId, RigidBody, RigidBodyDescriptor,
 };
 use crate::broadphase::{BroadPhaseEntry, BroadPhaseSap};
+use crate::bvh::{Bvh, BvhItem};
 use crate::constraints::{solve_constraints, Constraint, ConstraintId, ConstraintKind};
 use crate::diagnostics::{PhysicsDiagnosticsSnapshot, PhysicsWorldState};
 use crate::error::{PhysicsError, PhysicsResult};
 use crate::math::{validate_finite, PhysicsTransform, Vec3, EPSILON};
-use crate::narrowphase::{collide_shapes, ContactManifold};
+use crate::narrowphase::{collide_shapes, collide_shapes_manifold, ContactManifold};
 use crate::query::{
     distance_point_to_shape, raycast_shape_unchecked, DistanceHit, OverlapHit, QueryFilter, Ray,
     RaycastHit,
 };
 use crate::shape::{Aabb3, Collider, ColliderDescriptor, ColliderId, Shape};
-use crate::solver::{solve_contacts, SolverConfig, SolverContact};
+use crate::solver::{solve_contacts, SolverConfig, SolverContact, WarmStartCache};
 
 /// Default maximum rigid bodies per physics world.
 pub const DEFAULT_MAX_BODIES: usize = 65_536;
@@ -168,8 +169,13 @@ pub struct PhysicsWorld {
     constraint_free: VecDeque<u32>,
     constraint_count: usize,
 
-    // Reusable per-step scratch buffers (minimizes steady-state allocations).
+    // Reusable per-step scratch buffers & acceleration structures.
     broadphase: BroadPhaseSap,
+    query_bvh: Bvh,
+    bvh_items_scratch: Vec<BvhItem>,
+    bvh_planes_scratch: Vec<usize>,
+    bvh_dirty: bool,
+    warm_cache: WarmStartCache,
     finite_entries: Vec<BroadPhaseEntry>,
     plane_entries: Vec<(usize, usize)>,
     candidate_pairs: Vec<(usize, usize)>,
@@ -219,6 +225,11 @@ impl PhysicsWorld {
             constraint_free: VecDeque::new(),
             constraint_count: 0,
             broadphase: BroadPhaseSap::new(),
+            query_bvh: Bvh::new(),
+            bvh_items_scratch: Vec::new(),
+            bvh_planes_scratch: Vec::new(),
+            bvh_dirty: true,
+            warm_cache: WarmStartCache::new(),
             finite_entries: Vec::new(),
             plane_entries: Vec::new(),
             candidate_pairs: Vec::new(),
@@ -377,6 +388,10 @@ impl PhysicsWorld {
         self.sensor_overlaps.clear();
         self.dense_bodies_scratch.clear();
         self.body_slot_to_dense.clear();
+        self.warm_cache.clear();
+        self.bvh_items_scratch.clear();
+        self.bvh_planes_scratch.clear();
+        self.bvh_dirty = true;
     }
 
     fn ensure_not_shutdown(&self) -> PhysicsResult<()> {
@@ -401,6 +416,7 @@ impl PhysicsWorld {
             body,
         )?;
         self.body_count += 1;
+        self.bvh_dirty = true;
         Ok(BodyId::from_parts(self.world_id, idx, gen))
     }
 
@@ -453,6 +469,7 @@ impl PhysicsWorld {
                 self.constraint_count -= 1;
             }
         }
+        self.bvh_dirty = true;
         Ok(removed)
     }
 
@@ -479,6 +496,7 @@ impl PhysicsWorld {
         if b.kind == BodyKind::Dynamic {
             b.wake_up();
         }
+        self.bvh_dirty = true;
         Ok(())
     }
 
@@ -509,6 +527,7 @@ impl PhysicsWorld {
             col,
         )?;
         self.collider_count += 1;
+        self.bvh_dirty = true;
         Ok(ColliderId::from_parts(self.world_id, idx, gen))
     }
 
@@ -524,6 +543,7 @@ impl PhysicsWorld {
         )
         .ok_or(PhysicsError::StaleCollider(id))?;
         self.collider_count -= 1;
+        self.bvh_dirty = true;
         Ok(removed)
     }
 
@@ -699,7 +719,9 @@ impl PhysicsWorld {
             }
             let tfa = ca.world_transform(ba.transform());
             let tfb = cb.world_transform(bb.transform());
-            if let Some((normal, point)) = collide_shapes(ca.shape, tfa, cb.shape, tfb) {
+            if let Some((normal, points, point_count)) =
+                collide_shapes_manifold(ca.shape, tfa, cb.shape, tfb)
+            {
                 let is_sensor = ca.is_sensor || cb.is_sensor;
                 if is_sensor {
                     let ida = ColliderId::from_parts(
@@ -714,13 +736,13 @@ impl PhysicsWorld {
                     );
                     self.sensor_overlaps.push((ida, idb));
                 }
-                self.manifolds.push(ContactManifold {
-                    collider_a: ca_idx,
-                    collider_b: cb_idx,
+                self.manifolds.push(ContactManifold::from_points(
+                    ca_idx,
+                    cb_idx,
                     normal,
-                    point,
+                    &points[..point_count],
                     is_sensor,
-                });
+                ));
             }
         }
         self.last_narrowphase_us = np_start.elapsed().as_micros() as u64;
@@ -777,6 +799,7 @@ impl PhysicsWorld {
             &mut self.dense_bodies_scratch,
             &solver_contacts,
             &self.solver_config,
+            &mut self.warm_cache,
         );
 
         let mut constraint_entries = Vec::with_capacity(self.constraint_count);
@@ -799,6 +822,7 @@ impl PhysicsWorld {
                 &mut self.dense_bodies_scratch,
                 &constraint_entries,
                 self.config.constraint_iterations,
+                dt,
             );
         }
 
@@ -851,7 +875,36 @@ impl PhysicsWorld {
         }
         self.last_solver_us = solve_start.elapsed().as_micros() as u64;
         self.step_count = self.step_count.saturating_add(1);
+        self.bvh_dirty = true;
         self.last_step_us = step_start.elapsed().as_micros() as u64;
+    }
+
+    fn ensure_query_bvh(&mut self) {
+        if !self.bvh_dirty {
+            return;
+        }
+        self.bvh_items_scratch.clear();
+        self.bvh_planes_scratch.clear();
+        for (c_idx, c_slot) in self.collider_slots.iter().enumerate() {
+            let Some(col) = c_slot.value.as_ref() else {
+                continue;
+            };
+            let Some(body) = get_slot(&self.body_slots, col.body.index(), col.body.generation())
+            else {
+                continue;
+            };
+            let tf = col.world_transform(body.transform());
+            if col.shape.is_plane() {
+                self.bvh_planes_scratch.push(c_idx);
+            } else if let Some(aabb) = col.shape.world_aabb(tf) {
+                self.bvh_items_scratch.push(BvhItem {
+                    collider_idx: c_idx,
+                    aabb,
+                });
+            }
+        }
+        self.query_bvh.rebuild(&self.bvh_items_scratch);
+        self.bvh_dirty = false;
     }
 
     /// Returns sensor/trigger collider pairs overlapping during the most recent step.
@@ -874,49 +927,55 @@ impl PhysicsWorld {
                 message: "max_dist must be >= 0.0".to_owned(),
             });
         }
+        self.ensure_query_bvh();
         let start = Instant::now();
         let mut best: Option<RaycastHit> = None;
         let mut limit = max_dist;
+        let world_id = self.world_id;
+        let col_slots = &self.collider_slots;
+        let body_slots = &self.body_slots;
 
-        for (c_idx, c_slot) in self.collider_slots.iter().enumerate() {
-            let Some(col) = c_slot.value.as_ref() else {
-                continue;
+        let mut test_collider = |c_idx: usize, cur_limit: f64| -> f64 {
+            let Some(col) = col_slots[c_idx].value.as_ref() else {
+                return cur_limit;
             };
             if (!filter.include_sensors && col.is_sensor)
                 || !col.filter.matches_mask(filter.layer_mask)
             {
-                continue;
+                return cur_limit;
             }
-            let Some(body) = get_slot(&self.body_slots, col.body.index(), col.body.generation())
-            else {
-                continue;
+            let Some(body) = get_slot(body_slots, col.body.index(), col.body.generation()) else {
+                return cur_limit;
             };
             if !filter.include_static && body.kind == BodyKind::Static {
-                continue;
+                return cur_limit;
             }
             let tf = col.world_transform(body.transform());
-            // Broad-phase AABB slab early-out for finite shapes.
-            if let Some(aabb) = col.shape.world_aabb(tf) {
-                if aabb.raycast(ray.origin, ray.direction, limit).is_none() {
-                    continue;
-                }
-            }
-            if let Some((dist, normal)) = raycast_shape_unchecked(ray, limit, col.shape, tf) {
-                if dist < limit || best.is_none() {
-                    limit = dist;
+            if let Some((dist, normal)) = raycast_shape_unchecked(ray, cur_limit, col.shape, tf) {
+                if dist < cur_limit || best.is_none() {
                     best = Some(RaycastHit {
                         body: col.body,
                         collider: ColliderId::from_parts(
-                            self.world_id,
+                            world_id,
                             c_idx as u32,
-                            c_slot.generation,
+                            col_slots[c_idx].generation,
                         ),
                         distance: dist,
                         point: ray.point_at(dist),
                         normal,
                     });
+                    return dist;
                 }
             }
+            cur_limit
+        };
+
+        self.query_bvh.query_ray(ray, limit, |c_idx, cur_limit| {
+            limit = test_collider(c_idx, cur_limit);
+            limit
+        });
+        for &c_idx in &self.bvh_planes_scratch {
+            limit = test_collider(c_idx, limit);
         }
         self.last_query_us = start.elapsed().as_micros() as u64;
         Ok(best)
@@ -938,41 +997,51 @@ impl PhysicsWorld {
         );
         let query_aabb = valid_shape.world_aabb(norm_tf);
 
+        self.ensure_query_bvh();
         let start = Instant::now();
         let mut hits = Vec::new();
-        for (c_idx, c_slot) in self.collider_slots.iter().enumerate() {
-            let Some(col) = c_slot.value.as_ref() else {
-                continue;
+        let world_id = self.world_id;
+        let col_slots = &self.collider_slots;
+        let body_slots = &self.body_slots;
+
+        let mut test_col = |c_idx: usize| {
+            let Some(col) = col_slots[c_idx].value.as_ref() else {
+                return;
             };
             if (!filter.include_sensors && col.is_sensor)
                 || !col.filter.matches_mask(filter.layer_mask)
             {
-                continue;
+                return;
             }
-            let Some(body) = get_slot(&self.body_slots, col.body.index(), col.body.generation())
-            else {
-                continue;
+            let Some(body) = get_slot(body_slots, col.body.index(), col.body.generation()) else {
+                return;
             };
             if !filter.include_static && body.kind == BodyKind::Static {
-                continue;
+                return;
             }
             let tf = col.world_transform(body.transform());
-            if let (Some(qa), Some(ca)) = (query_aabb, col.shape.world_aabb(tf)) {
-                if !qa.intersects(ca) {
-                    continue;
-                }
-            }
             if collide_shapes(valid_shape, norm_tf, col.shape, tf).is_some() {
                 hits.push(OverlapHit {
                     body: col.body,
                     collider: ColliderId::from_parts(
-                        self.world_id,
+                        world_id,
                         c_idx as u32,
-                        c_slot.generation,
+                        col_slots[c_idx].generation,
                     ),
                     is_sensor: col.is_sensor,
                 });
             }
+        };
+
+        if let Some(qa) = query_aabb {
+            self.query_bvh.query_aabb(qa, &mut test_col);
+        } else {
+            for c_idx in 0..col_slots.len() {
+                test_col(c_idx);
+            }
+        }
+        for &c_idx in &self.bvh_planes_scratch {
+            test_col(c_idx);
         }
         self.last_query_us = start.elapsed().as_micros() as u64;
         Ok(hits)
@@ -986,24 +1055,23 @@ impl PhysicsWorld {
     ) -> PhysicsResult<Option<DistanceHit>> {
         self.ensure_not_shutdown()?;
         point.validate("point")?;
+        self.ensure_query_bvh();
         let start = Instant::now();
         let mut best: Option<DistanceHit> = None;
+        let world_id = self.world_id;
+        let col_slots = &self.collider_slots;
+        let body_slots = &self.body_slots;
 
-        for (c_idx, c_slot) in self.collider_slots.iter().enumerate() {
-            let Some(col) = c_slot.value.as_ref() else {
-                continue;
-            };
+        let mut eval = |c_idx: usize| -> Option<f64> {
+            let col = col_slots[c_idx].value.as_ref()?;
             if (!filter.include_sensors && col.is_sensor)
                 || !col.filter.matches_mask(filter.layer_mask)
             {
-                continue;
+                return None;
             }
-            let Some(body) = get_slot(&self.body_slots, col.body.index(), col.body.generation())
-            else {
-                continue;
-            };
+            let body = get_slot(body_slots, col.body.index(), col.body.generation())?;
             if !filter.include_static && body.kind == BodyKind::Static {
-                continue;
+                return None;
             }
             let tf = col.world_transform(body.transform());
             let d = distance_point_to_shape(point, col.shape, tf);
@@ -1011,13 +1079,19 @@ impl PhysicsWorld {
                 best = Some(DistanceHit {
                     body: col.body,
                     collider: ColliderId::from_parts(
-                        self.world_id,
+                        world_id,
                         c_idx as u32,
-                        c_slot.generation,
+                        col_slots[c_idx].generation,
                     ),
                     distance: d,
                 });
             }
+            Some(d)
+        };
+
+        self.query_bvh.query_closest(point, f64::MAX, &mut eval);
+        for &c_idx in &self.bvh_planes_scratch {
+            let _ = eval(c_idx);
         }
         self.last_query_us = start.elapsed().as_micros() as u64;
         Ok(best)
@@ -1060,7 +1134,10 @@ impl PhysicsWorld {
             + self.sensor_overlaps.capacity() * std::mem::size_of::<(ColliderId, ColliderId)>()
             + self.dense_bodies_scratch.capacity() * std::mem::size_of::<RigidBody>()
             + self.body_slot_to_dense.capacity() * std::mem::size_of::<Option<usize>>();
-        (bodies + cols + cons + scratch) as u64 + self.broadphase.estimated_bytes()
+        (bodies + cols + cons + scratch) as u64
+            + self.broadphase.estimated_bytes()
+            + self.query_bvh.estimated_bytes()
+            + self.warm_cache.estimated_bytes()
     }
 
     /// Exports a structured [`PhysicsDiagnosticsSnapshot`].

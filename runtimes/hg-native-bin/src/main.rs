@@ -91,6 +91,31 @@ impl RuntimeServerState {
                 hard_limit_bytes: 128 * 1024 * 1024,
             },
         );
+        for id in [
+            hg_physics::PHYSICS_ENGINE_SUBSYSTEM_ID,
+            hg_world::WORLD_ENGINE_SUBSYSTEM_ID,
+            hg_entity::ENTITY_ENGINE_SUBSYSTEM_ID,
+        ] {
+            budgets.insert(
+                id.as_str().to_owned(),
+                SubsystemBudgetLimit {
+                    soft_limit_bytes: 16 * 1024 * 1024,
+                    hard_limit_bytes: 32 * 1024 * 1024,
+                },
+            );
+        }
+        let world = hg_world::WorldEngine::new("hg-native-world");
+        let mut physics_sub =
+            hg_physics::PhysicsEngineSubsystem::new(hg_physics::PhysicsWorld::new());
+        physics_sub.set_world_hook(Box::new(world.physics_hook(physics_sub.world().world_id())));
+        let mut entity_sub = hg_entity::EntityEngineSubsystem::new(
+            hg_entity::EntityWorld::new(),
+            hg_entity::EntityScheduler::new(),
+        );
+        entity_sub.set_world_hook(Box::new(world.entity_hook(entity_sub.world().world_id())));
+        let world_sub = hg_world::WorldEngineSubsystem::new(world);
+        let graphics_sub = hg_graphics::GraphicsEngineSubsystem::headless();
+
         let engine = Engine::builder(EngineConfig {
             name: "hg-native-runtime".to_owned(),
             ..EngineConfig::default()
@@ -110,6 +135,10 @@ impl RuntimeServerState {
             .register_subsystem(ChunkStoreSubsystem::new())
         })
         .and_then(|b| b.register_subsystem(SimdComputeSubsystem::new()))
+        .and_then(|b| b.register_subsystem(physics_sub))
+        .and_then(|b| b.register_subsystem(world_sub))
+        .and_then(|b| b.register_subsystem(entity_sub))
+        .and_then(|b| b.register_subsystem(graphics_sub))
         .and_then(|b| b.build())
         .expect("valid default hg-core engine configuration");
         Self {

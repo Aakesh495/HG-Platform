@@ -26,11 +26,7 @@
 
 ## Known Conditions & Remaining Limitations
 
-1. **Concrete `hg-world` and `hg-physics` crates do not yet exist.** Integration is currently verified through trait ports (`WorldContextHook`, `PhysicsBridge`) and mock adapters in integration tests rather than concrete world/physics crates.
-2. **Sequential system execution only.** Parallel scheduling is intentionally deferred until a component read/write access-conflict model is designed and tested.
-3. **`for_each_two_without` iterates `A` directly** rather than selecting the smaller dense set between `A` and `B`, and query arity is currently 1–2 components (plus 2-with-1-exclusion).
-4. **Benchmark harness is single-run `Instant` wall-clock** (`entity_bench.rs`) without multi-sample statistics (`criterion` intentionally omitted to add zero new dependencies), and `random lookup 50000` measures sequential spawn-order iteration.
-5. **No `hg-native-bin` host wiring yet.** `EntityEngineSubsystem` mounts cleanly into `hg_core::Engine`; wiring it into the native runtime host binary is deferred until world/physics workloads require live entities.
+All previously listed Phase 6 engineering conditions have since been closed on branch `feat/complete-engine-conditions` (see [`docs/architecture/hg-engine-suite/ENGINE_SUITE_COMPLETION.md`](../hg-engine-suite/ENGINE_SUITE_COMPLETION.md)): concrete `hg-world` & `hg-physics` integration, `SystemAccess` + `parallel_batches()` conflict-free scheduler waves, smaller-set `for_each_two_without`, multi-iteration benchmarks with true xorshift64 pseudo-random lookup, and live `hg-native-bin` host wiring.
 
 ## Local vs CI Status
 

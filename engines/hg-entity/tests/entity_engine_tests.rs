@@ -619,3 +619,100 @@ fn mounts_inside_hg_core_engine_with_world_hook_physics_bridge_and_json_diagnost
     assert!(evs.contains(&"world_tick"));
     assert!(evs.contains(&"world_close"));
 }
+
+#[test]
+fn parallel_batches_respects_read_write_conflicts_and_asymmetric_exclusion() {
+    use hg_entity::SystemAccess;
+
+    #[derive(Clone, Copy)]
+    struct CompA;
+    #[derive(Clone, Copy)]
+    struct CompB;
+    #[derive(Clone, Copy)]
+    struct CompC;
+
+    struct ReadWriteA;
+    impl EntitySystem for ReadWriteA {
+        fn id(&self) -> EntitySystemId {
+            EntitySystemId::new("rw_a")
+        }
+        fn access(&self) -> SystemAccess {
+            SystemAccess::empty().write::<CompA>()
+        }
+        fn run(&mut self, _: &mut EntityWorld, _: f32) -> hg_entity::EntityResult<()> {
+            Ok(())
+        }
+    }
+
+    struct WriteB;
+    impl EntitySystem for WriteB {
+        fn id(&self) -> EntitySystemId {
+            EntitySystemId::new("w_b")
+        }
+        fn access(&self) -> SystemAccess {
+            SystemAccess::empty().write::<CompB>()
+        }
+        fn run(&mut self, _: &mut EntityWorld, _: f32) -> hg_entity::EntityResult<()> {
+            Ok(())
+        }
+    }
+
+    struct ReadA;
+    impl EntitySystem for ReadA {
+        fn id(&self) -> EntitySystemId {
+            EntitySystemId::new("r_a")
+        }
+        fn access(&self) -> SystemAccess {
+            SystemAccess::empty().read::<CompA>()
+        }
+        fn run(&mut self, _: &mut EntityWorld, _: f32) -> hg_entity::EntityResult<()> {
+            Ok(())
+        }
+    }
+
+    struct ExclusiveSys;
+    impl EntitySystem for ExclusiveSys {
+        fn id(&self) -> EntitySystemId {
+            EntitySystemId::new("excl")
+        }
+        fn run(&mut self, _: &mut EntityWorld, _: f32) -> hg_entity::EntityResult<()> {
+            Ok(())
+        }
+    }
+
+    let mut sched = EntityScheduler::new();
+    sched.register(ReadWriteA).unwrap();
+    sched.register(WriteB).unwrap();
+    sched.register(ReadA).unwrap();
+    sched.register(ExclusiveSys).unwrap();
+
+    let batches = sched.parallel_batches().unwrap();
+    // Lexicographical order: excl (batch 0), r_a + w_b (batch 1, disjoint), rw_a (batch 2, conflicts with r_a).
+    assert!(batches.iter().any(
+        |b| b.contains(&EntitySystemId::new("r_a")) && b.contains(&EntitySystemId::new("w_b"))
+    ));
+    assert!(batches.iter().any(|b| b == &[EntitySystemId::new("excl")]));
+    assert!(!batches.iter().any(
+        |b| b.contains(&EntitySystemId::new("rw_a")) && b.contains(&EntitySystemId::new("r_a"))
+    ));
+
+    // Asymmetric exclusion query (|A| > |B|) picks smaller dense set B without losing accuracy.
+    let mut world = EntityWorld::new();
+    world.register_component::<CompA>().unwrap();
+    world.register_component::<CompB>().unwrap();
+    world.register_component::<CompC>().unwrap();
+    for i in 0..20 {
+        let e = world.spawn().unwrap();
+        world.insert(e, CompA).unwrap();
+        if i < 4 {
+            world.insert(e, CompB).unwrap();
+        }
+        if i == 2 {
+            world.insert(e, CompC).unwrap();
+        }
+    }
+    let count = world
+        .for_each_two_without::<CompA, CompB, CompC>(|_, _, _| {})
+        .unwrap();
+    assert_eq!(count, 3);
+}

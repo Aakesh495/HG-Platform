@@ -14,11 +14,15 @@ path = "src/main.rs"
 [dependencies]
 hg-chunk-store = { path = "../../engines/hg-chunk-store" }
 hg-core = { path = "../../engines/hg-core" }
+hg-entity = { path = "../../engines/hg-entity" }
+hg-graphics = { path = "../../engines/hg-graphics" }
 hg-ipc = { path = "../../crates/hg-ipc" }
 hg-logging = { path = "../../crates/hg-logging" }
 hg-performance = { path = "../../engines/hg-performance" }
+hg-physics = { path = "../../engines/hg-physics" }
 hg-platform-core = { path = "../../crates/hg-platform-core" }
 hg-simd = { path = "../../engines/hg-simd" }
+hg-world = { path = "../../engines/hg-world" }
 serde_json.workspace = true
 tokio.workspace = true
 

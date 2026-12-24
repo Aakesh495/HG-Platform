@@ -26,13 +26,7 @@
 
 ## Known Conditions & Remaining Limitations
 
-1. **Concrete `hg-graphics` and `hg-world` crates do not yet exist.** Integration uses `hg-core::Subsystem`, `PhysicsWorldHook`, and the `hg_entity::PhysicsBridge` adapter test.
-2. **Single-point contact manifolds & no warm-starting.** Flat face-on-face box stacks may drift slightly relative to 4-point clipped island solvers.
-3. **`Capsule`–`Obb` narrow phase samples 3 points along the capsule segment** rather than exact GJK/EPA.
-4. **Spatial queries use linear slot scan with AABB early-out** (fast for `<= 1,000` bodies; BVH recommended for large static worlds).
-5. **Sequential single-threaded simulation & non-cross-platform determinism.** Parallel simulation and cross-CPU bitwise determinism are intentionally deferred/unclaimed.
-6. **Hinge and spring joints deferred** until multi-body island solving is introduced.
-7. **Benchmark is single-run `Instant` wall-clock** without multi-sample statistical harness.
+All previously listed Phase 5 engineering conditions have since been closed on branch `feat/complete-engine-conditions` (see [`docs/architecture/hg-engine-suite/ENGINE_SUITE_COMPLETION.md`](../hg-engine-suite/ENGINE_SUITE_COMPLETION.md)): concrete `hg-graphics` & `hg-world` crates, 4-point contact manifolds + warm-starting, exact golden-section `Capsule`–`Obb` collision, BVH-accelerated spatial queries (9.1× raycast / 6.2× overlap speedup), `Spring` & `Hinge` joints, multi-iteration benchmarks, and `hg-native-bin` host wiring. Only hardware-inherent cross-CPU IEEE-754 bitwise determinism and a GPU `wgpu` backend remain outside zero-dependency scope.
 
 ## Local vs CI Status
 

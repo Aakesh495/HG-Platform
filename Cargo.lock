@@ -1660,6 +1660,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hg-graphics"
+version = "0.1.0"
+dependencies = [
+ "hg-core",
+ "hg-performance",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "hg-hardware"
 version = "0.1.0"
 dependencies = [
@@ -1753,11 +1764,15 @@ version = "0.1.0"
 dependencies = [
  "hg-chunk-store",
  "hg-core",
+ "hg-entity",
+ "hg-graphics",
  "hg-ipc",
  "hg-logging",
  "hg-performance",
+ "hg-physics",
  "hg-platform-core",
  "hg-simd",
+ "hg-world",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1874,6 +1889,22 @@ dependencies = [
 [[package]]
 name = "hg-simd"
 version = "0.1.0"
+
+[[package]]
+name = "hg-world"
+version = "0.1.0"
+dependencies = [
+ "hg-chunk-store",
+ "hg-core",
+ "hg-entity",
+ "hg-graphics",
+ "hg-performance",
+ "hg-physics",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "http"

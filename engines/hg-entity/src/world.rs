@@ -520,15 +520,31 @@ impl EntityWorld {
             .ok_or_else(EntityError::unregistered::<B>)?;
 
         let mut visited = 0usize;
-        for (idx, a) in set_a.iter() {
-            if guard_c.as_ref().is_some_and(|c| c.contains_index(idx)) {
-                continue;
+        if set_a.len() <= set_b.len() {
+            for (idx, a) in set_a.iter() {
+                if guard_c.as_ref().is_some_and(|c| c.contains_index(idx)) {
+                    continue;
+                }
+                if let Some(b) = set_b.get(idx) {
+                    if let Some(id) = self.allocator.handle_for_index(idx) {
+                        if self.allocator.is_active(id) {
+                            f(id, a, b);
+                            visited += 1;
+                        }
+                    }
+                }
             }
-            if let Some(b) = set_b.get(idx) {
-                if let Some(id) = self.allocator.handle_for_index(idx) {
-                    if self.allocator.is_active(id) {
-                        f(id, a, b);
-                        visited += 1;
+        } else {
+            for (idx, b) in set_b.iter() {
+                if guard_c.as_ref().is_some_and(|c| c.contains_index(idx)) {
+                    continue;
+                }
+                if let Some(a) = set_a.get(idx) {
+                    if let Some(id) = self.allocator.handle_for_index(idx) {
+                        if self.allocator.is_active(id) {
+                            f(id, a, b);
+                            visited += 1;
+                        }
                     }
                 }
             }
