@@ -202,6 +202,41 @@ pub enum IpcCommand {
         code: String,
         message: String,
     },
+    /// Creates and initializes a playable native game session inside the Host Orchestrator.
+    CreateGameSession {
+        scene_id: String,
+    },
+    /// Submits a validated fixed-point movement/jump input command (`*_milli` scaled by 1000).
+    SubmitInput {
+        player_id: u64,
+        sequence: u64,
+        move_x_milli: i32,
+        move_z_milli: i32,
+        jump: bool,
+        sprint: bool,
+        yaw_milli_rad: i32,
+        pitch_milli_rad: i32,
+    },
+    /// Requests an interaction with the nearest valid interactable entity in range.
+    TriggerInteract {
+        player_id: u64,
+    },
+    /// Advances the active session by `steps` fixed simulation ticks (bounded 1..=60).
+    StepSession {
+        steps: u32,
+    },
+    /// Atomically saves the active game session to a validated slot name.
+    SaveSession {
+        slot: String,
+    },
+    /// Loads and verifies a saved game session slot into the active session.
+    LoadSession {
+        slot: String,
+    },
+    /// Returns the live authoritative session snapshot (entities, player pos, beacon, inventory, frame stats).
+    GetSessionSnapshot,
+    /// Stops and cleans up the active game session without terminating the runtime process.
+    StopGameSession,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,6 +353,51 @@ impl IpcRequest {
             {
                 return Err(IpcError::InvalidMessage(
                     "error code/message exceeds maximum length".to_string(),
+                ));
+            }
+            IpcCommand::CreateGameSession { scene_id }
+                if scene_id.is_empty()
+                    || scene_id.len() > 64
+                    || !scene_id.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                    }) =>
+            {
+                return Err(IpcError::InvalidMessage(
+                    "scene_id must be 1..=64 lowercase [a-z0-9_-] characters".to_string(),
+                ));
+            }
+            IpcCommand::SubmitInput {
+                move_x_milli,
+                move_z_milli,
+                ..
+            } if !(-1000..=1000).contains(move_x_milli)
+                || !(-1000..=1000).contains(move_z_milli) =>
+            {
+                return Err(IpcError::InvalidMessage(
+                    "movement milli axes must be within -1000..=1000".to_string(),
+                ));
+            }
+            IpcCommand::SubmitInput {
+                pitch_milli_rad, ..
+            } if !(-1571..=1571).contains(pitch_milli_rad) => {
+                return Err(IpcError::InvalidMessage(
+                    "pitch_milli_rad must be within -1571..=1571".to_string(),
+                ));
+            }
+            IpcCommand::StepSession { steps } if !(1..=60).contains(steps) => {
+                return Err(IpcError::InvalidMessage(
+                    "steps must be within 1..=60".to_string(),
+                ));
+            }
+            IpcCommand::SaveSession { slot } | IpcCommand::LoadSession { slot }
+                if slot.is_empty()
+                    || slot.len() > 64
+                    || !slot
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+            {
+                return Err(IpcError::InvalidMessage(
+                    "slot must be 1..=64 [a-zA-Z0-9_-] characters".to_string(),
                 ));
             }
             _ => {}

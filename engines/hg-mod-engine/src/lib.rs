@@ -37,6 +37,7 @@ pub mod package;
 pub mod permissions;
 pub mod resources;
 pub mod runtime;
+pub mod signing;
 pub mod storage;
 
 pub use archive::{
@@ -83,6 +84,10 @@ pub use runtime::declarative::DeclarativeRuntime;
 #[cfg(feature = "wasm-runtime")]
 pub use runtime::wasm::{create_shared_wasm_engine, WasmModRuntime, HOST_MODULE_NAME};
 pub use runtime::{ModContext, ModRuntime, RuntimeUsageSnapshot};
+pub use signing::{
+    canonical_signing_message, sign_package_digest, verify_package_signature, ModSignatureEnvelope,
+    ModTrustedKey, ED25519_PUBLIC_KEY_BYTES, ED25519_SIGNATURE_BYTES,
+};
 pub use storage::{
     ConfigMigrator, ModConfigFile, ModStorage, MAX_MOD_CONFIG_BYTES, MAX_MOD_DATA_FILE_BYTES,
 };

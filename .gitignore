@@ -1,6 +1,7 @@
 # Target & build outputs
 target/
 release/
+dist/
 **/*.rs.bk
 
 # Legacy archived Electron app & installer logs

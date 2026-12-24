@@ -1,3 +1,4 @@
+pub mod host;
 mod subsystems;
 
 use hg_core::{
@@ -74,6 +75,7 @@ struct RuntimeServerState {
     last_store_error: Option<String>,
     session_validator: SessionValidator,
     metrics: RuntimeMetrics,
+    host: Option<host::HostOrchestrator>,
 }
 
 impl RuntimeServerState {
@@ -189,6 +191,7 @@ impl RuntimeServerState {
             last_store_error: None,
             session_validator,
             metrics: RuntimeMetrics::new(),
+            host: None,
         }
     }
 
@@ -762,6 +765,9 @@ async fn handle_connection(
                 )
             }
             IpcCommand::Shutdown => {
+                if let Some(mut orch) = state.host.take() {
+                    orch.shutdown();
+                }
                 if let Err(e) = state.engine.shutdown() {
                     state.metrics.errors.add(1);
                     log("ERROR", &format!("HG Core Engine shutdown failed: {e}"));
@@ -772,6 +778,224 @@ async fn handle_connection(
                     "shutdown",
                     IpcResponse::ok(req.request_id, json!({ "shutdown": true })),
                     true,
+                )
+            }
+            IpcCommand::CreateGameSession { scene_id } => {
+                let save_dir = state
+                    .data_dir
+                    .as_ref()
+                    .unwrap_or(&state.base_data_dir)
+                    .join("sessions")
+                    .join(&scene_id);
+                if let Some(mut prev) = state.host.take() {
+                    prev.shutdown();
+                }
+                match host::HostOrchestrator::new(Some(save_dir)).and_then(|mut orch| {
+                    let snap = orch.initialize_scene(&scene_id)?;
+                    orch.start()?;
+                    Ok((orch, snap))
+                }) {
+                    Ok((orch, _)) => {
+                        let snap = orch.snapshot();
+                        state.host = Some(orch);
+                        log(
+                            "INFO",
+                            &format!("Game session started for scene '{scene_id}'"),
+                        );
+                        (
+                            "create_game_session",
+                            IpcResponse::ok(req.request_id, json!({ "session": snap })),
+                            false,
+                        )
+                    }
+                    Err(e) => {
+                        state.metrics.errors.add(1);
+                        log("ERROR", &format!("CreateGameSession failed: {e}"));
+                        (
+                            "create_game_session",
+                            IpcResponse::err(req.request_id, "SESSION_INIT_FAILED", e),
+                            false,
+                        )
+                    }
+                }
+            }
+            IpcCommand::SubmitInput {
+                player_id,
+                sequence,
+                move_x_milli,
+                move_z_milli,
+                jump,
+                sprint,
+                yaw_milli_rad,
+                pitch_milli_rad,
+            } => match state.host.as_mut() {
+                None => {
+                    state.metrics.errors.add(1);
+                    (
+                        "submit_input",
+                        IpcResponse::err(req.request_id, "NO_SESSION", "No active game session"),
+                        false,
+                    )
+                }
+                Some(orch) => {
+                    let cmd = host::HostOrchestrator::command_from_milli(
+                        player_id,
+                        sequence,
+                        move_x_milli,
+                        move_z_milli,
+                        jump,
+                        sprint,
+                        yaw_milli_rad,
+                        pitch_milli_rad,
+                    );
+                    match orch.submit_player_input(&cmd) {
+                        Ok(()) => (
+                            "submit_input",
+                            IpcResponse::ok(req.request_id, json!({ "accepted": true })),
+                            false,
+                        ),
+                        Err(e) => {
+                            state.metrics.errors.add(1);
+                            (
+                                "submit_input",
+                                IpcResponse::err(req.request_id, "INPUT_REJECTED", e),
+                                false,
+                            )
+                        }
+                    }
+                }
+            },
+            IpcCommand::TriggerInteract { player_id } => match state.host.as_mut() {
+                None => {
+                    state.metrics.errors.add(1);
+                    (
+                        "trigger_interact",
+                        IpcResponse::err(req.request_id, "NO_SESSION", "No active game session"),
+                        false,
+                    )
+                }
+                Some(orch) => {
+                    match orch.trigger_interact(hg_gameplay_engine::PlayerId(player_id)) {
+                        Ok(outcome) => (
+                            "trigger_interact",
+                            IpcResponse::ok(
+                                req.request_id,
+                                json!({ "outcome": outcome, "session": orch.snapshot() }),
+                            ),
+                            false,
+                        ),
+                        Err(e) => {
+                            state.metrics.errors.add(1);
+                            (
+                                "trigger_interact",
+                                IpcResponse::err(req.request_id, "INTERACT_REJECTED", e),
+                                false,
+                            )
+                        }
+                    }
+                }
+            },
+            IpcCommand::StepSession { steps } => match state.host.as_mut() {
+                None => {
+                    state.metrics.errors.add(1);
+                    (
+                        "step_session",
+                        IpcResponse::err(req.request_id, "NO_SESSION", "No active game session"),
+                        false,
+                    )
+                }
+                Some(orch) => match orch.step_simulation(steps) {
+                    Ok(snap) => (
+                        "step_session",
+                        IpcResponse::ok(req.request_id, json!({ "session": snap })),
+                        false,
+                    ),
+                    Err(e) => {
+                        state.metrics.errors.add(1);
+                        (
+                            "step_session",
+                            IpcResponse::err(req.request_id, "STEP_FAILED", e),
+                            false,
+                        )
+                    }
+                },
+            },
+            IpcCommand::SaveSession { slot } => match state.host.as_mut() {
+                None => {
+                    state.metrics.errors.add(1);
+                    (
+                        "save_session",
+                        IpcResponse::err(req.request_id, "NO_SESSION", "No active game session"),
+                        false,
+                    )
+                }
+                Some(orch) => match orch.save_session(&slot) {
+                    Ok(()) => (
+                        "save_session",
+                        IpcResponse::ok(req.request_id, json!({ "saved": true, "slot": slot })),
+                        false,
+                    ),
+                    Err(e) => {
+                        state.metrics.errors.add(1);
+                        (
+                            "save_session",
+                            IpcResponse::err(req.request_id, "SAVE_FAILED", e),
+                            false,
+                        )
+                    }
+                },
+            },
+            IpcCommand::LoadSession { slot } => match state.host.as_mut() {
+                None => {
+                    state.metrics.errors.add(1);
+                    (
+                        "load_session",
+                        IpcResponse::err(req.request_id, "NO_SESSION", "No active game session"),
+                        false,
+                    )
+                }
+                Some(orch) => match orch.load_session(&slot) {
+                    Ok(recovered) => (
+                        "load_session",
+                        IpcResponse::ok(
+                            req.request_id,
+                            json!({
+                                "loaded": true,
+                                "recoveredFromCorruption": recovered,
+                                "session": orch.snapshot(),
+                            }),
+                        ),
+                        false,
+                    ),
+                    Err(e) => {
+                        state.metrics.errors.add(1);
+                        (
+                            "load_session",
+                            IpcResponse::err(req.request_id, "LOAD_FAILED", e),
+                            false,
+                        )
+                    }
+                },
+            },
+            IpcCommand::GetSessionSnapshot => {
+                let diag = state.host.as_ref().map(|h| h.diagnostics_json());
+                (
+                    "get_session_snapshot",
+                    IpcResponse::ok(
+                        req.request_id,
+                        json!({ "active": diag.is_some(), "diagnostics": diag }),
+                    ),
+                    false,
+                )
+            }
+            IpcCommand::StopGameSession => {
+                if let Some(mut orch) = state.host.take() {
+                    orch.shutdown();
+                }
+                (
+                    "stop_game_session",
+                    IpcResponse::ok(req.request_id, json!({ "stopped": true })),
+                    false,
                 )
             }
             IpcCommand::Error { code, message } => {

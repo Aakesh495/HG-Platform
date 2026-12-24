@@ -1466,3 +1466,69 @@ fn wasm_hg_log_sanitizes_bounds_checks_and_hot_reload_activation_rollback() {
     assert_eq!(engine.state_of(&log_id), Some(ModState::Active));
     engine.shutdown_all(None);
 }
+
+#[test]
+fn ed25519_package_signing_verifies_publisher_and_fails_closed() {
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let pk_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+    let trusted_key =
+        hg_mod_engine::ModTrustedKey::from_public_bytes(&pk_bytes, Some("HG Release".to_owned()));
+
+    let mut m = sample_manifest("signed_mod", "1.0.0", ModRuntimeKind::Declarative);
+    m.assets.push(ModAssetDeclaration {
+        path: "assets/data.txt".to_owned(),
+        kind: ResourceKind::Metadata,
+    });
+    m.integrity
+        .insert("assets/data.txt".to_owned(), sha256_hex(b"hello"));
+    let mut files = BTreeMap::new();
+    files.insert("assets/data.txt".to_owned(), b"hello".to_vec());
+    let digest = hg_mod_engine::compute_canonical_tree_digest(&files);
+    let sig = hg_mod_engine::sign_package_digest(&kp, &m.id, &m.version, &digest).unwrap();
+
+    // Accepted even when allow_unsigned_local == false!
+    let strict_cfg = ModEngineConfig {
+        allow_unsigned_local: false,
+        trusted_signing_keys: vec![trusted_key.clone()],
+        ..ModEngineConfig::default()
+    };
+    let pkg = ModPackage::from_parts_signed(m.clone(), files.clone(), &sig, &strict_cfg).unwrap();
+    assert!(pkg.is_signed());
+    let mut eng = ModEngine::new(strict_cfg.clone()).unwrap();
+    let id = eng.register_package(pkg).unwrap();
+    eng.resolve_all().unwrap();
+    assert!(eng.activate_all(None).is_empty());
+    assert_eq!(eng.state_of(&id), Some(ModState::Active));
+
+    // Tampered file fails verification even if manifest integrity updated without re-signing.
+    let mut bad_files = BTreeMap::new();
+    bad_files.insert("assets/data.txt".to_owned(), b"TAMPERED".to_vec());
+    let mut bad_m = m.clone();
+    bad_m
+        .integrity
+        .insert("assets/data.txt".to_owned(), sha256_hex(b"TAMPERED"));
+    assert!(matches!(
+        ModPackage::from_parts_signed(bad_m, bad_files, &sig, &strict_cfg),
+        Err(ModError::UnsignedPackageRejected { .. })
+    ));
+
+    // Revoked key rejected immediately.
+    let mut revoked_cfg = strict_cfg.clone();
+    revoked_cfg.revoked_key_ids.insert(trusted_key.key_id);
+    assert!(matches!(
+        ModPackage::from_parts_signed(m.clone(), files.clone(), &sig, &revoked_cfg),
+        Err(ModError::UnsignedPackageRejected { .. })
+    ));
+
+    // Untrusted key rejected when trusted_signing_keys is empty.
+    let empty_cfg = ModEngineConfig::default();
+    assert!(matches!(
+        ModPackage::from_parts_signed(m, files, &sig, &empty_cfg),
+        Err(ModError::UnsignedPackageRejected { .. })
+    ));
+}

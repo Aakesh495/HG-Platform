@@ -29,6 +29,7 @@ hg-resource = { path = "../../engines/hg-resource" }
 hg-scripting-engine = { path = "../../engines/hg-scripting-engine" }
 hg-simd = { path = "../../engines/hg-simd" }
 hg-world = { path = "../../engines/hg-world" }
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

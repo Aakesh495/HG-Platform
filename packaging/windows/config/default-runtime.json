@@ -1,0 +1,9 @@
+{
+  "product": "HG Platform",
+  "runtime": "HG Native",
+  "allowUnsignedLocal": false,
+  "modsRoot": null,
+  "graphicsBackend": "headless",
+  "audioBackend": "null",
+  "notes": "Unsigned local packages are disabled by default. Enable allowUnsignedLocal only for isolated local development."
+}

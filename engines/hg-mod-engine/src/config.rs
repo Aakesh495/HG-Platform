@@ -87,6 +87,12 @@ pub struct ModEngineConfig {
     pub allowed_capabilities: BTreeSet<ModCapability>,
     /// Whether unsigned local packages are permitted (must be explicitly opted in).
     pub allow_unsigned_local: bool,
+    /// Trusted Ed25519 publisher public keys for signed `.hgmod` verification.
+    #[serde(default)]
+    pub trusted_signing_keys: Vec<crate::signing::ModTrustedKey>,
+    /// Revoked signing key identifiers (always rejected even if listed as trusted).
+    #[serde(default)]
+    pub revoked_key_ids: BTreeSet<String>,
     /// Logical memory budget ceiling advertised to `hg-core::MemoryBudgetManager`.
     pub memory_budget_bytes: u64,
 }
@@ -120,6 +126,8 @@ impl Default for ModEngineConfig {
             allowed_capabilities: allowed,
             // Fail-closed by default: unsigned local packages require explicit opt-in.
             allow_unsigned_local: false,
+            trusted_signing_keys: Vec::new(),
+            revoked_key_ids: BTreeSet::new(),
             memory_budget_bytes: 32 * 1024 * 1024,
         }
     }

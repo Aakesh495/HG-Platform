@@ -8,7 +8,7 @@
 //!
 //! This crate isolates all hardware SIMD `unsafe` intrinsics behind a safe, capability-token API
 //! so HG Native Runtime engine crates (`hg-core`, `hg-world`, `hg-graphics`,
-//! `hg-runtime-native`) retain `#![forbid(unsafe_code)]`.
+//! `hg-native-client`) retain `#![forbid(unsafe_code)]`.
 //!
 //! Key design choices audited against Google Highway (`google/highway`):
 //! - **Outer-boundary dynamic dispatch (`dispatch` / `dispatch_with`):** ISA selection runs once

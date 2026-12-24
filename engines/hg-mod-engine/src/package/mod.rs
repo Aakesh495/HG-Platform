@@ -43,7 +43,7 @@ pub(crate) fn ensure_package_trust(
     if !verified_signed && !cfg.allow_unsigned_local {
         return Err(ModError::UnsignedPackageRejected {
             mod_id: mod_label.to_owned(),
-            reason: "cryptographic package signing is not yet implemented and allowUnsignedLocal is false; enable allowUnsignedLocal explicitly only for trusted local development packages".to_owned(),
+            reason: "package lacks a verified Ed25519 signature and allowUnsignedLocal is false; supply a trusted signature envelope or enable allowUnsignedLocal only for local development".to_owned(),
         });
     }
     Ok(())
@@ -55,6 +55,35 @@ impl ModPackage {
     /// Always `false` for unsigned local packages even when SHA-256 integrity checks pass.
     pub const fn is_signed(&self) -> bool {
         self.verified_signed
+    }
+
+    /// Builds and validates a signed package from explicit parts, verifying `signature` against
+    /// `cfg.trusted_signing_keys` and `cfg.revoked_key_ids` (works with `allow_unsigned_local = false`).
+    pub fn from_parts_signed(
+        manifest: ModManifest,
+        files: BTreeMap<String, Vec<u8>>,
+        signature: &crate::signing::ModSignatureEnvelope,
+        cfg: &ModEngineConfig,
+    ) -> ModResult<Self> {
+        manifest.validate()?;
+        manifest.check_host_compatibility(&cfg.engine_version, &cfg.mod_api_version)?;
+        verify_package_contents(&manifest, &files, cfg)?;
+        let package_digest = compute_canonical_tree_digest(&files);
+        crate::signing::verify_package_signature(
+            signature,
+            &manifest.id,
+            &manifest.version,
+            &package_digest,
+            &cfg.trusted_signing_keys,
+            &cfg.revoked_key_ids,
+        )?;
+        Ok(Self {
+            manifest,
+            files,
+            package_digest,
+            source_path: None,
+            verified_signed: true,
+        })
     }
 
     /// Loads and strictly validates a `.hgmod` ZIP archive without extracting to disk first.
