@@ -8,6 +8,7 @@ authors.workspace = true
 description = "HG World Engine — chunked voxel world state bridging hg-core, hg-entity, hg-physics, and hg-chunk-store"
 
 [dependencies]
+flate2.workspace = true
 hg-chunk-store = { path = "../hg-chunk-store" }
 hg-core = { path = "../hg-core" }
 hg-entity = { path = "../hg-entity" }
