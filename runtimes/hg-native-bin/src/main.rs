@@ -96,6 +96,7 @@ impl RuntimeServerState {
             hg_audio::AUDIO_ENGINE_SUBSYSTEM_ID,
             hg_networking::NETWORKING_ENGINE_SUBSYSTEM_ID,
             hg_mod_engine::MOD_ENGINE_SUBSYSTEM_ID,
+            hg_scripting_engine::SCRIPTING_ENGINE_SUBSYSTEM_ID,
             hg_physics::PHYSICS_ENGINE_SUBSYSTEM_ID,
             hg_world::WORLD_ENGINE_SUBSYSTEM_ID,
             hg_entity::ENTITY_ENGINE_SUBSYSTEM_ID,
@@ -135,6 +136,13 @@ impl RuntimeServerState {
         let mod_sub =
             hg_mod_engine::ModEngineSubsystem::new(hg_mod_engine::ModEngineConfig::default())
                 .expect("valid default mod engine subsystem");
+        // Shares the single fuel-metered `wasmi::Engine` owned by ModEngineSubsystem.
+        let script_sub =
+            hg_scripting_engine::ScriptingEngineSubsystem::with_shared_mod_wasm_engine(
+                hg_scripting_engine::ScriptingEngineConfig::default(),
+                mod_sub.mod_engine(),
+            )
+            .expect("valid default scripting engine subsystem");
 
         let engine = Engine::builder(EngineConfig {
             name: "hg-native-runtime".to_owned(),
@@ -162,6 +170,7 @@ impl RuntimeServerState {
         .and_then(|b| b.register_subsystem(audio_sub))
         .and_then(|b| b.register_subsystem(networking_sub))
         .and_then(|b| b.register_subsystem(mod_sub))
+        .and_then(|b| b.register_subsystem(script_sub))
         .and_then(|b| b.register_subsystem(graphics_sub))
         .and_then(|b| b.build())
         .expect("valid default hg-core engine configuration");

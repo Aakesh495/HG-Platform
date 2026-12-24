@@ -1,0 +1,30 @@
+[package]
+name = "hg-scripting-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+authors.workspace = true
+description = "HG Scripting Engine — deterministic, capability-gated, fuel-metered WASM scripting runtime for HG Platform"
+
+[features]
+default = ["wasm-runtime"]
+wasm-runtime = ["dep:wasmi", "hg-mod-engine/wasm-runtime"]
+
+[dependencies]
+hex.workspace = true
+hg-core = { path = "../hg-core" }
+hg-mod-engine = { path = "../hg-mod-engine", default-features = false }
+hg-networking = { path = "../hg-networking" }
+hg-performance = { path = "../hg-performance" }
+hg-resource = { path = "../hg-resource" }
+semver = "1.0"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wasmi = { version = "2.0", default-features = false, features = ["stable", "std", "validate", "auto-dispatch", "deterministic"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"

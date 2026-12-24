@@ -118,6 +118,23 @@ impl ModEngine {
         self.mods.get(mod_id).map(|m| m.state)
     }
 
+    /// Returns the host-granted immutable permissions of `mod_id`, if registered.
+    pub fn permissions_of(&self, mod_id: &ModId) -> Option<&ModPermissions> {
+        self.mods.get(mod_id).map(|m| &m.permissions)
+    }
+
+    /// Returns the validated manifest of `mod_id`, if registered.
+    pub fn manifest_of(&self, mod_id: &ModId) -> Option<&crate::manifest::ModManifest> {
+        self.mods.get(mod_id).map(|m| &m.package.manifest)
+    }
+
+    /// Returns a cloned handle to the shared fuel-metered [`wasmi::Engine`] so companion
+    /// engines (such as `hg-scripting-engine`) can reuse a single VM instance.
+    #[cfg(feature = "wasm-runtime")]
+    pub fn shared_wasm_engine(&self) -> Arc<wasmi::Engine> {
+        Arc::clone(&self.wasm_engine)
+    }
+
     /// Registers a pre-validated [`ModPackage`] in [`ModState::Validated`].
     pub fn register_package(&mut self, package: ModPackage) -> ModResult<ModId> {
         let mod_id = package.manifest.id.clone();

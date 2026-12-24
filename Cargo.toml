@@ -25,6 +25,7 @@ members = [
     "engines/hg-audio",
     "engines/hg-networking",
     "engines/hg-mod-engine",
+    "engines/hg-scripting-engine",
 ]
 
 [workspace.package]

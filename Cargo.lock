@@ -1884,6 +1884,7 @@ dependencies = [
  "hg-physics",
  "hg-platform-core",
  "hg-resource",
+ "hg-scripting-engine",
  "hg-simd",
  "hg-world",
  "serde_json",
@@ -2014,6 +2015,26 @@ dependencies = [
  "hg-runtime-api",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "hg-scripting-engine"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hg-core",
+ "hg-mod-engine",
+ "hg-networking",
+ "hg-performance",
+ "hg-resource",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "wasmi",
 ]
 
 [[package]]

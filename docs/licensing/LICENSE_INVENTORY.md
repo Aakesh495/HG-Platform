@@ -1,6 +1,6 @@
-# HG Platform — License Inventory (Updated Phase 10.1)
+# HG Platform — License Inventory (Updated Phase 11)
 
-## Workspace License Matrix (24 Members)
+## Workspace License Matrix (25 Members)
 
 Verified directly from `cargo metadata --format-version 1 --locked`:
 
@@ -11,7 +11,7 @@ Verified directly from `cargo metadata --format-version 1 --locked`:
 | **HG Java Runtime Adapter** | `runtimes/hg-runtime-java` | `2021` | `MIT` | Original HG code |
 | **HG Native Client Adapter** | `runtimes/hg-native-client` | `2021` | `MIT` | IPC client + Windows Job Object supervisor only; **zero** `engines/*` dependencies |
 | **HG Engine Foundations (Adapted)** | `engines/hg-simd`, `engines/hg-chunk-store`, `engines/hg-performance` | `2024` / `2024` / `2021` | `LGPL-3.0-or-later` | Selectively adapted from Horizon commit `c2fa48c53ba54f2202b08cdba0fbcaf7ced29711` |
-| **HG Engine Subsystems (Phases 2–10)** | `engines/hg-core`, `hg-entity`, `hg-physics`, `hg-graphics`, `hg-world`, `hg-resource`, `hg-audio`, `hg-networking`, `hg-mod-engine` | `2021` | `LGPL-3.0-or-later` | Original HG engine crates (`#![forbid(unsafe_code)]`) |
+| **HG Engine Subsystems (Phases 2–11)** | `engines/hg-core`, `hg-entity`, `hg-physics`, `hg-graphics`, `hg-world`, `hg-resource`, `hg-audio`, `hg-networking`, `hg-mod-engine`, `hg-scripting-engine` | `2021` | `LGPL-3.0-or-later` | Original HG engine crates (`#![forbid(unsafe_code)]`) |
 | **HG Native Runtime Binary** | `runtimes/hg-native-bin` (`hg-native.exe`) | `2021` | **`LGPL-3.0-or-later`** | Standalone process linking the `LGPL-3.0-or-later` engine crates |
 
 ## Direct & Key Transitive Third-Party Crates (Verified via `cargo metadata`)
@@ -24,8 +24,8 @@ Verified directly from `cargo metadata --format-version 1 --locked`:
 | `quinn` | `0.11.12` | `hg-networking` (`--features quinn-quic`) | `MIT OR Apache-2.0` | Optional feature (CI passed) |
 | `rustls` | `0.23.47` | `hg-networking` (`--features quinn-quic`), `reqwest` | `Apache-2.0 OR ISC OR MIT` | Approved (CI passed) |
 | `zip` | `9.10.0` | `hg-launcher`, `hg-mod-engine` | `MIT` | Approved (CI passed) |
-| `semver` | `1.0.28` | `hg-mod-engine` | `MIT OR Apache-2.0` | Approved (CI passed) |
-| `wasmi` | `2.0.6` | `hg-mod-engine` (`wasm-runtime`) | `MIT/Apache-2.0` | Approved (trimmed features, no `wat`/`memory64`; CI passed) |
+| `semver` | `1.0.28` | `hg-mod-engine`, `hg-scripting-engine` | `MIT OR Apache-2.0` | Approved (CI passed) |
+| `wasmi` | `2.0.6` | `hg-mod-engine`, `hg-scripting-engine` (`wasm-runtime`) | `MIT/Apache-2.0` | Approved (trimmed features, no `wat`/`memory64`; CI passed) |
 | `wasmi_core` | `2.0.6` | transitive (`wasmi`) | `MIT/Apache-2.0` | Approved (CI passed) |
 | `wasmi_ir` | `2.0.6` | transitive (`wasmi`) | `MIT/Apache-2.0` | Approved (CI passed) |
 | `wasmi_collections` | `2.0.6` | transitive (`wasmi`) | `MIT/Apache-2.0` | Approved (CI passed) |
