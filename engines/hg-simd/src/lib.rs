@@ -932,6 +932,26 @@ where
     }
 }
 
+/// Reports detected CPU SIMD capabilities for runtime diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimdCapabilitiesReport {
+    pub active_isa: Isa,
+    pub hardware_isa: Isa,
+    pub f32_lanes: usize,
+    pub supported: Vec<Isa>,
+}
+
+pub fn detect_capabilities_report() -> SimdCapabilitiesReport {
+    let active_isa = Isa::detect();
+    let hardware_isa = Isa::detect_hardware();
+    SimdCapabilitiesReport {
+        active_isa,
+        hardware_isa,
+        f32_lanes: active_isa.f32_lanes(),
+        supported: Isa::supported_list(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1257,25 +1277,5 @@ mod tests {
                 }
             }
         }
-    }
-}
-
-/// Reports detected CPU SIMD capabilities for runtime diagnostics.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SimdCapabilitiesReport {
-    pub active_isa: Isa,
-    pub hardware_isa: Isa,
-    pub f32_lanes: usize,
-    pub supported: Vec<Isa>,
-}
-
-pub fn detect_capabilities_report() -> SimdCapabilitiesReport {
-    let active_isa = Isa::detect();
-    let hardware_isa = Isa::detect_hardware();
-    SimdCapabilitiesReport {
-        active_isa,
-        hardware_isa,
-        f32_lanes: active_isa.f32_lanes(),
-        supported: Isa::supported_list(),
     }
 }
