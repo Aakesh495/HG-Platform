@@ -35,6 +35,8 @@ pub const DEFAULT_WASM_MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_WASM_MAX_TABLE_ELEMENTS: usize = 1024;
 /// Default WASM fuel budget per single guest invocation.
 pub const DEFAULT_WASM_FUEL_PER_CALL: u64 = 1_000_000;
+/// Hard upper ceiling for `wasm_fuel_per_call` to prevent unbounded execution via config.
+pub const MAX_WASM_FUEL_PER_CALL: u64 = 100_000_000;
 /// Default maximum WASM module binary size (`4 MiB`).
 pub const DEFAULT_MAX_WASM_MODULE_BYTES: usize = 4 * 1024 * 1024;
 /// Default bounded event queue depth.
@@ -116,7 +118,8 @@ impl Default for ModEngineConfig {
             max_event_recursion: DEFAULT_MAX_EVENT_RECURSION,
             max_mod_logs_per_window: DEFAULT_MAX_MOD_LOGS_PER_WINDOW,
             allowed_capabilities: allowed,
-            allow_unsigned_local: true,
+            // Fail-closed by default: unsigned local packages require explicit opt-in.
+            allow_unsigned_local: false,
             memory_budget_bytes: 32 * 1024 * 1024,
         }
     }
@@ -182,10 +185,10 @@ impl ModEngineConfig {
                 message: "must be within 1..=65536".to_owned(),
             });
         }
-        if self.wasm_fuel_per_call == 0 {
+        if self.wasm_fuel_per_call == 0 || self.wasm_fuel_per_call > MAX_WASM_FUEL_PER_CALL {
             return Err(ModError::InvalidConfig {
                 field: "wasm_fuel_per_call",
-                message: "must be > 0".to_owned(),
+                message: format!("must be within 1..={MAX_WASM_FUEL_PER_CALL}"),
             });
         }
         if self.event_queue_capacity == 0 || self.event_queue_capacity > 65_536 {

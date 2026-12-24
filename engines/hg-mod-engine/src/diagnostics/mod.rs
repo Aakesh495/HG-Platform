@@ -55,6 +55,8 @@ pub struct ModEngineDiagnosticsSnapshot {
     pub active_mods: usize,
     /// Total failed mods.
     pub failed_mods: usize,
+    /// Total malformed/rejected packages isolated during discovery.
+    pub discovery_failures: usize,
     /// Last dependency resolution duration in microseconds.
     pub dependency_resolution_us: u64,
     /// Total load time of last load batch in microseconds.

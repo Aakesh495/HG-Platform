@@ -79,6 +79,15 @@ pub enum ModError {
     #[error("Unsafe path rejected: {0}")]
     UnsafePath(String),
 
+    /// Package is unsigned and host policy forbids unsigned local packages.
+    #[error("Unsigned mod package rejected for '{mod_id}': {reason}")]
+    UnsignedPackageRejected {
+        /// Mod ID or redacted package label.
+        mod_id: String,
+        /// Actionable explanation and policy guidance.
+        reason: String,
+    },
+
     /// SHA-256 content integrity check failed.
     #[error("Integrity verification failed for '{file}': expected {expected}, got {actual}")]
     IntegrityMismatch {

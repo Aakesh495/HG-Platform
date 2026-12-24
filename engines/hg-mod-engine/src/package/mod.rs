@@ -25,9 +25,38 @@ pub struct ModPackage {
     pub package_digest: String,
     /// Optional origin path (kept internal, never exported in redacted diagnostics).
     source_path: Option<PathBuf>,
+    /// Whether this package passed cryptographic publisher signature verification.
+    ///
+    /// Note: SHA-256 manifest hashes provide integrity checking only and do **not**
+    /// set this flag. Until Ed25519 package signing is wired in, this remains `false`.
+    verified_signed: bool,
+}
+
+/// Enforces the fail-closed unsigned-package policy across all ingestion and registration paths.
+///
+/// SHA-256 digests verify content integrity only; they do **not** authenticate the publisher.
+pub(crate) fn ensure_package_trust(
+    cfg: &ModEngineConfig,
+    mod_label: &str,
+    verified_signed: bool,
+) -> ModResult<()> {
+    if !verified_signed && !cfg.allow_unsigned_local {
+        return Err(ModError::UnsignedPackageRejected {
+            mod_id: mod_label.to_owned(),
+            reason: "cryptographic package signing is not yet implemented and allowUnsignedLocal is false; enable allowUnsignedLocal explicitly only for trusted local development packages".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 impl ModPackage {
+    /// Returns `true` if this package passed cryptographic publisher signature verification.
+    ///
+    /// Always `false` for unsigned local packages even when SHA-256 integrity checks pass.
+    pub const fn is_signed(&self) -> bool {
+        self.verified_signed
+    }
+
     /// Loads and strictly validates a `.hgmod` ZIP archive without extracting to disk first.
     pub fn from_archive(path: &Path, cfg: &ModEngineConfig) -> ModResult<Self> {
         let (summary, files) = read_and_validate_archive(path, cfg)?;
@@ -35,6 +64,7 @@ impl ModPackage {
             ModError::InvalidManifest(format!("package missing required '{MANIFEST_FILENAME}'"))
         })?;
         let manifest = ModManifest::from_json_bytes(manifest_bytes)?;
+        ensure_package_trust(cfg, manifest.id.as_str(), false)?;
         manifest.check_host_compatibility(&cfg.engine_version, &cfg.mod_api_version)?;
         verify_package_contents(&manifest, &files, cfg)?;
         Ok(Self {
@@ -42,6 +72,7 @@ impl ModPackage {
             files,
             package_digest: summary.archive_sha256,
             source_path: Some(path.to_path_buf()),
+            verified_signed: false,
         })
     }
 
@@ -60,6 +91,7 @@ impl ModPackage {
         let manifest_path = resolve_confined_path(&canon_root, MANIFEST_FILENAME, true)?;
         let manifest_bytes = read_file_bounded(&manifest_path, cfg.max_entry_bytes)?;
         let manifest = ModManifest::from_json_bytes(&manifest_bytes)?;
+        ensure_package_trust(cfg, manifest.id.as_str(), false)?;
         manifest.check_host_compatibility(&cfg.engine_version, &cfg.mod_api_version)?;
 
         let mut files = BTreeMap::new();
@@ -109,6 +141,7 @@ impl ModPackage {
             files,
             package_digest: digest,
             source_path: Some(canon_root),
+            verified_signed: false,
         })
     }
 
@@ -119,6 +152,7 @@ impl ModPackage {
         cfg: &ModEngineConfig,
     ) -> ModResult<Self> {
         manifest.validate()?;
+        ensure_package_trust(cfg, manifest.id.as_str(), false)?;
         manifest.check_host_compatibility(&cfg.engine_version, &cfg.mod_api_version)?;
         if !files.contains_key(MANIFEST_FILENAME) {
             let raw = serde_json::to_vec(&manifest)
@@ -132,6 +166,7 @@ impl ModPackage {
             files,
             package_digest: digest,
             source_path: None,
+            verified_signed: false,
         })
     }
 
@@ -239,6 +274,26 @@ fn verify_package_contents(
             )));
         }
     }
+    // Build explicit allowlist of declared package files; reject undeclared extras.
+    let mut allowed_files = BTreeSet::new();
+    allowed_files.insert(MANIFEST_FILENAME.to_owned());
+    for asset in &manifest.assets {
+        allowed_files.insert(validate_relative_package_path(&asset.path)?);
+    }
+    if let Some(ref rel) = manifest.entry_points.wasm_module {
+        allowed_files.insert(validate_relative_package_path(rel)?);
+    }
+    for rel in manifest.integrity.keys() {
+        allowed_files.insert(validate_relative_package_path(rel)?);
+    }
+    for path in files.keys() {
+        if !allowed_files.contains(path) {
+            return Err(ModError::ArchiveSecurity(format!(
+                "undeclared file rejected from package: '{path}'"
+            )));
+        }
+    }
+
     // Verify every declared SHA-256 integrity entry.
     for (rel, expected_hash) in &manifest.integrity {
         let norm = validate_relative_package_path(rel)?;
@@ -247,15 +302,45 @@ fn verify_package_contents(
         })?;
         verify_sha256(&norm, bytes, expected_hash)?;
     }
+
+    // When a manifest provides integrity digests, require every non-manifest file to be covered.
+    if !manifest.integrity.is_empty() {
+        for path in files.keys() {
+            if path != MANIFEST_FILENAME && !manifest.integrity.contains_key(path) {
+                return Err(ModError::InvalidManifest(format!(
+                    "package file '{path}' is missing a required SHA-256 integrity entry"
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
 /// Discovers and strictly validates `.hgmod` archives and unpacked mod directories under `root`.
 ///
-/// Rejects duplicate mod IDs and enforces `cfg.max_mods`.
+/// Fails on the first invalid package encountered. Prefer [`discover_packages_isolated`] when
+/// one malformed package must not block loading unrelated valid mods.
 pub fn discover_packages(root: &Path, cfg: &ModEngineConfig) -> ModResult<Vec<ModPackage>> {
+    let (discovered, errors) = discover_packages_isolated(root, cfg)?;
+    if let Some((_, first_err)) = errors.into_iter().next() {
+        return Err(first_err);
+    }
+    Ok(discovered)
+}
+
+/// Result tuple produced by [`discover_packages_isolated`]: `(valid_packages, isolated_failures)`.
+pub type DiscoveryOutcome = (Vec<ModPackage>, Vec<(String, ModError)>);
+
+/// Discovers `.hgmod` archives and unpacked mod directories while isolating invalid packages.
+///
+/// Returns `(valid_packages, failures)` where each failure records a redacted entry name (never
+/// an absolute OS path) alongside its [`ModError`].
+pub fn discover_packages_isolated(
+    root: &Path,
+    cfg: &ModEngineConfig,
+) -> ModResult<DiscoveryOutcome> {
     if !root.exists() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     if is_symlink_or_reparse_point(root)? {
         return Err(ModError::UnsafePath(
@@ -275,6 +360,7 @@ pub fn discover_packages(root: &Path, cfg: &ModEngineConfig) -> ModResult<Vec<Mo
     entries.sort();
 
     let mut discovered = Vec::new();
+    let mut failures = Vec::new();
     let mut seen_ids = BTreeSet::new();
 
     for path in entries {
@@ -284,25 +370,37 @@ pub fn discover_packages(root: &Path, cfg: &ModEngineConfig) -> ModResult<Vec<Mo
         if name.starts_with('.') || name == "storage" || name == "config" {
             continue;
         }
-        let pkg = if path.is_file() && name.to_ascii_lowercase().ends_with(".hgmod") {
-            ModPackage::from_archive(&path, cfg)?
+        let pkg_res = if path.is_file() && name.to_ascii_lowercase().ends_with(".hgmod") {
+            ModPackage::from_archive(&path, cfg)
         } else if path.is_dir() && path.join(MANIFEST_FILENAME).is_file() {
-            ModPackage::from_directory(&path, cfg)?
+            ModPackage::from_directory(&path, cfg)
         } else {
             continue;
         };
+        let pkg = match pkg_res {
+            Ok(p) => p,
+            Err(err) => {
+                failures.push((name.to_owned(), err));
+                continue;
+            }
+        };
         if discovered.len() >= cfg.max_mods {
-            return Err(ModError::CapacityExceeded {
-                kind: "mods",
-                limit: cfg.max_mods,
-            });
+            failures.push((
+                name.to_owned(),
+                ModError::CapacityExceeded {
+                    kind: "mods",
+                    limit: cfg.max_mods,
+                },
+            ));
+            continue;
         }
         if !seen_ids.insert(pkg.manifest.id.clone()) {
-            return Err(ModError::DuplicateMod(pkg.manifest.id));
+            failures.push((name.to_owned(), ModError::DuplicateMod(pkg.manifest.id)));
+            continue;
         }
         discovered.push(pkg);
     }
-    Ok(discovered)
+    Ok((discovered, failures))
 }
 
 /// Validates and atomically installs a `.hgmod` archive into `<install_root>/<mod_id>`.
@@ -312,6 +410,7 @@ pub fn install_archive(
     cfg: &ModEngineConfig,
 ) -> ModResult<ModPackage> {
     let pkg = ModPackage::from_archive(archive_path, cfg)?;
+    ensure_package_trust(cfg, pkg.manifest.id.as_str(), pkg.is_signed())?;
     let target = install_root.join(pkg.manifest.id.as_str());
     write_files_atomically(&target, &pkg.files)?;
     Ok(pkg)

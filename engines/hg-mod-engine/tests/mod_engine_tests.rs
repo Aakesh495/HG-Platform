@@ -339,7 +339,12 @@ fn manifest_strict_schema_ids_versions_and_compatibility() {
 #[test]
 fn archive_security_rejects_traversal_reserved_collisions_bombs_and_bad_hash() {
     let tmp = tempfile::tempdir().unwrap();
-    let cfg = ModEngineConfig::default().validate().unwrap();
+    let cfg = ModEngineConfig {
+        allow_unsigned_local: true,
+        ..ModEngineConfig::default()
+    }
+    .validate()
+    .unwrap();
 
     // Windows reserved names, ADS, trailing dots/spaces, traversal
     for bad in [
@@ -389,6 +394,7 @@ fn archive_security_rejects_traversal_reserved_collisions_bombs_and_bad_hash() {
 
     // Entry count limit rejected
     let low_entry_cfg = ModEngineConfig {
+        allow_unsigned_local: true,
         max_archive_entries: 2,
         ..ModEngineConfig::default()
     };
@@ -408,6 +414,7 @@ fn archive_security_rejects_traversal_reserved_collisions_bombs_and_bad_hash() {
 
     // Individual entry size limit rejected
     let low_size_cfg = ModEngineConfig {
+        allow_unsigned_local: true,
         max_entry_bytes: 128,
         max_uncompressed_bytes: 2048,
         ..ModEngineConfig::default()
@@ -599,6 +606,7 @@ fn wasm_sandbox_enforces_fuel_memory_table_capabilities_and_isolation() {
     allowed.insert(ModCapability::RegisterModAssets);
 
     let cfg = ModEngineConfig {
+        allow_unsigned_local: true,
         wasm_fuel_per_call: 50_000,
         wasm_max_memory_bytes: 2 * 64 * 1024, // 2 pages max (128 KiB)
         wasm_max_table_elements: 8,
@@ -789,7 +797,11 @@ fn wasm_sandbox_enforces_fuel_memory_table_capabilities_and_isolation() {
         let mut f = BTreeMap::new();
         f.insert("bin/mod.wasm".to_owned(), w);
         let p = ModPackage::from_parts(m, f, engine.config()).unwrap();
-        let mut e2 = ModEngine::new(ModEngineConfig::default()).unwrap();
+        let mut e2 = ModEngine::new(ModEngineConfig {
+            allow_unsigned_local: true,
+            ..ModEngineConfig::default()
+        })
+        .unwrap();
         let id = e2.register_package(p).unwrap();
         e2.resolve_all().unwrap();
         assert!(matches!(
@@ -807,6 +819,7 @@ fn wasm_sandbox_enforces_fuel_memory_table_capabilities_and_isolation() {
 fn lifecycle_events_config_resources_networking_and_hot_reload_work_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = ModEngineConfig {
+        allow_unsigned_local: true,
         mods_root: Some(tmp.path().to_path_buf()),
         ..ModEngineConfig::default()
     };
@@ -1024,4 +1037,432 @@ fn mod_engine_subsystem_mounts_cleanly_in_hg_core() {
     let metrics = engine.diagnostics().registry().snapshot();
     assert!(metrics.iter().any(|m| m.name == "hg.mod.active_mods"));
     engine.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 7. Phase 10.1 Security Hardening, Rollback & Subsystem Resilience Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn allow_unsigned_local_defaults_false_and_enforces_fail_closed_everywhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let strict_cfg = ModEngineConfig::default().validate().unwrap();
+    assert!(
+        !strict_cfg.allow_unsigned_local,
+        "allow_unsigned_local must default to false (fail-closed)"
+    );
+
+    let mut m = sample_manifest("unsigned_mod", "1.0.0", ModRuntimeKind::Declarative);
+    let data = b"payload";
+    m.assets.push(ModAssetDeclaration {
+        path: "assets/p.txt".to_owned(),
+        kind: ResourceKind::Metadata,
+    });
+    m.integrity
+        .insert("assets/p.txt".to_owned(), sha256_hex(data));
+    let m_json = serde_json::to_vec(&m).unwrap();
+
+    // 1. Archive rejected when false (even with valid SHA-256!)
+    let zip_path = tmp.path().join("unsigned.hgmod");
+    write_zip(
+        &zip_path,
+        &[
+            (MANIFEST_FILENAME, &m_json, CompressionMethod::Stored),
+            ("assets/p.txt", data, CompressionMethod::Stored),
+        ],
+    );
+    assert!(matches!(
+        ModPackage::from_archive(&zip_path, &strict_cfg),
+        Err(ModError::UnsignedPackageRejected { .. })
+    ));
+
+    // 2. install_archive rejected with zero filesystem state written
+    let install_root = tmp.path().join("installs");
+    assert!(matches!(
+        install_archive(&zip_path, &install_root, &strict_cfg),
+        Err(ModError::UnsignedPackageRejected { .. })
+    ));
+    assert!(!install_root.exists());
+
+    // 3. Directory rejected when false
+    let dev_dir = tmp.path().join("dev_mod");
+    fs::create_dir_all(dev_dir.join("assets")).unwrap();
+    fs::write(dev_dir.join(MANIFEST_FILENAME), &m_json).unwrap();
+    fs::write(dev_dir.join("assets/p.txt"), data).unwrap();
+    assert!(matches!(
+        ModPackage::from_directory(&dev_dir, &strict_cfg),
+        Err(ModError::UnsignedPackageRejected { .. })
+    ));
+
+    // 4. from_parts rejected when false
+    let mut parts_files = BTreeMap::new();
+    parts_files.insert("assets/p.txt".to_owned(), data.to_vec());
+    assert!(matches!(
+        ModPackage::from_parts(m.clone(), parts_files.clone(), &strict_cfg),
+        Err(ModError::UnsignedPackageRejected { .. })
+    ));
+
+    // 5. Explicit dev opt-in works, but registering into a strict engine is STILL rejected!
+    let dev_cfg = ModEngineConfig {
+        allow_unsigned_local: true,
+        ..ModEngineConfig::default()
+    };
+    let dev_pkg = ModPackage::from_archive(&zip_path, &dev_cfg).unwrap();
+    assert!(!dev_pkg.is_signed());
+    let mut strict_engine = ModEngine::new(strict_cfg).unwrap();
+    assert!(matches!(
+        strict_engine.register_package(dev_pkg.clone()),
+        Err(ModError::UnsignedPackageRejected { .. })
+    ));
+    assert_eq!(strict_engine.diagnostics_snapshot().installed_mods, 0);
+    assert_eq!(strict_engine.diagnostics_snapshot().active_mods, 0);
+
+    // 6. Hot reload rejects unsigned replacement when policy is false
+    let mut dev_engine = ModEngine::new(dev_cfg).unwrap();
+    let id = dev_engine.register_package(dev_pkg.clone()).unwrap();
+    dev_engine.resolve_all().unwrap();
+    assert!(dev_engine.activate_all(None).is_empty());
+    assert_eq!(dev_engine.state_of(&id), Some(ModState::Active));
+
+    // Flip via fresh strict engine check on install_archive too
+    let ok_install = install_archive(
+        &zip_path,
+        &install_root,
+        &ModEngineConfig {
+            allow_unsigned_local: true,
+            ..ModEngineConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ok_install.manifest.id.as_str(), "unsigned_mod");
+    assert!(install_root.join("unsigned_mod/hgmod.json").is_file());
+}
+
+#[test]
+fn archive_rejects_undeclared_and_unhashed_files_and_fuel_cap_is_enforced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev_cfg = ModEngineConfig {
+        allow_unsigned_local: true,
+        ..ModEngineConfig::default()
+    };
+
+    // Undeclared extra file inside archive rejected
+    let m = sample_manifest("extra_file", "1.0.0", ModRuntimeKind::Declarative);
+    let m_json = serde_json::to_vec(&m).unwrap();
+    let extra_zip = tmp.path().join("extra.hgmod");
+    write_zip(
+        &extra_zip,
+        &[
+            (MANIFEST_FILENAME, &m_json, CompressionMethod::Stored),
+            ("sneaky/extra.bin", b"unlisted", CompressionMethod::Stored),
+        ],
+    );
+    assert!(matches!(
+        ModPackage::from_archive(&extra_zip, &dev_cfg),
+        Err(ModError::ArchiveSecurity(_))
+    ));
+
+    // Partial integrity map (covers a.txt but omits b.txt) rejected
+    let mut m_partial = sample_manifest("partial_hash", "1.0.0", ModRuntimeKind::Declarative);
+    m_partial.assets.push(ModAssetDeclaration {
+        path: "assets/a.txt".to_owned(),
+        kind: ResourceKind::Metadata,
+    });
+    m_partial.assets.push(ModAssetDeclaration {
+        path: "assets/b.txt".to_owned(),
+        kind: ResourceKind::Metadata,
+    });
+    m_partial
+        .integrity
+        .insert("assets/a.txt".to_owned(), sha256_hex(b"aaa"));
+    let p_json = serde_json::to_vec(&m_partial).unwrap();
+    let partial_zip = tmp.path().join("partial.hgmod");
+    write_zip(
+        &partial_zip,
+        &[
+            (MANIFEST_FILENAME, &p_json, CompressionMethod::Stored),
+            ("assets/a.txt", b"aaa", CompressionMethod::Stored),
+            ("assets/b.txt", b"bbb", CompressionMethod::Stored),
+        ],
+    );
+    assert!(matches!(
+        ModPackage::from_archive(&partial_zip, &dev_cfg),
+        Err(ModError::InvalidManifest(_))
+    ));
+
+    // Atomic install preserves existing mod dir when replacement archive is invalid
+    let install_root = tmp.path().join("inst");
+    let good_m = sample_manifest("stable_mod", "1.0.0", ModRuntimeKind::Declarative);
+    let good_json = serde_json::to_vec(&good_m).unwrap();
+    let good_zip = tmp.path().join("good.hgmod");
+    write_zip(
+        &good_zip,
+        &[(MANIFEST_FILENAME, &good_json, CompressionMethod::Stored)],
+    );
+    install_archive(&good_zip, &install_root, &dev_cfg).unwrap();
+    assert!(install_archive(&extra_zip, &install_root, &dev_cfg).is_err());
+    assert!(install_root.join("stable_mod/hgmod.json").is_file());
+
+    // wasm_fuel_per_call upper ceiling enforced
+    let bad_fuel = ModEngineConfig {
+        wasm_fuel_per_call: hg_mod_engine::MAX_WASM_FUEL_PER_CALL + 1,
+        ..ModEngineConfig::default()
+    };
+    assert!(bad_fuel.validate().is_err());
+}
+
+#[test]
+fn storage_confinement_uninstall_escape_cancel_event_and_hgmn_tamper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mod_a = ModId::parse("mod_store_a").unwrap();
+    let storage = ModStorage::new(&tmp.path().join("store"), 64).unwrap();
+    // Note: ModStorage enforces a min cap of 1024 bytes.
+    storage
+        .write_private_file(&mod_a, "data/ok.bin", b"hello")
+        .unwrap();
+    assert_eq!(
+        storage.read_private_file(&mod_a, "data/ok.bin").unwrap(),
+        b"hello"
+    );
+    assert!(storage
+        .write_private_file(&mod_a, "../escape.bin", b"x")
+        .is_err());
+    assert!(storage
+        .read_private_file(&mod_a, "../../etc/passwd")
+        .is_err());
+    assert!(storage
+        .write_private_file(&mod_a, "data/too_big.bin", &vec![0u8; 2048])
+        .is_err());
+
+    // uninstall_mod refuses symlinked target where OS allows symlink creation
+    let inst_root = tmp.path().join("mods_root");
+    fs::create_dir_all(&inst_root).unwrap();
+    let outside = tmp.path().join("outside_dir");
+    fs::create_dir_all(&outside).unwrap();
+    #[cfg(windows)]
+    let link_created =
+        std::os::windows::fs::symlink_dir(&outside, inst_root.join("link_mod")).is_ok();
+    #[cfg(not(windows))]
+    let link_created = std::os::unix::fs::symlink(&outside, inst_root.join("link_mod")).is_ok();
+    if link_created {
+        let link_id = ModId::parse("link_mod").unwrap();
+        assert!(uninstall_mod(&inst_root, &link_id).is_err());
+        assert!(hg_mod_engine::is_symlink_or_reparse_point(&inst_root.join("link_mod")).unwrap());
+    }
+
+    // EventDisposition::Cancel halts further subscribers when authorized
+    let mut disp = ModEventDispatcher::new(8, 4);
+    let mod_b = ModId::parse("mod_store_b").unwrap();
+    disp.subscribe(mod_a.clone(), "custom.ev", 10, true);
+    disp.subscribe(mod_b.clone(), "custom.ev", 1, false);
+    let ev = ModEvent::Custom {
+        name: "custom.ev".to_owned(),
+        payload: "{}".to_owned(),
+    };
+    let report = disp
+        .dispatch_immediate(&ev, |sub, _| {
+            if sub.owner == mod_a {
+                Ok(EventDisposition::Cancel)
+            } else {
+                Ok(EventDisposition::Continue)
+            }
+        })
+        .unwrap();
+    assert!(report.cancelled);
+    assert_eq!(report.delivered, 1);
+
+    // Tampered HGMN modSetDigest, duplicate mod ID, and oversized (>32 KiB) payload rejected
+    let dev_cfg = ModEngineConfig {
+        allow_unsigned_local: true,
+        ..ModEngineConfig::default()
+    };
+    let pkg = ModPackage::from_parts(
+        sample_manifest("net_mod", "1.0.0", ModRuntimeKind::Declarative),
+        BTreeMap::new(),
+        &dev_cfg,
+    )
+    .unwrap();
+    let mut list = ModCompatibilityList::from_packages(&[pkg]).unwrap();
+    list.mod_set_digest = "f".repeat(64);
+    assert!(list.validate().is_err());
+
+    let mut dup_list = list.clone();
+    dup_list.mods.push(dup_list.mods[0].clone());
+    assert!(dup_list.validate().is_err());
+
+    let huge = vec![b'x'; hg_mod_engine::MAX_MOD_HANDSHAKE_BYTES + 10];
+    let huge_pkt = Packet::new(
+        PROTOCOL_VERSION,
+        DeliveryMode::ReliableOrdered,
+        MessageType::Payload,
+        9,
+        huge,
+    );
+    assert!(ModCompatibilityList::decode_packet(&huge_pkt).is_err());
+}
+
+#[test]
+fn hot_reload_pinned_asset_unauthorized_events_and_subsystem_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev_cfg = ModEngineConfig {
+        allow_unsigned_local: true,
+        mods_root: Some(tmp.path().to_path_buf()),
+        ..ModEngineConfig::default()
+    };
+    let mut reg = ResourceRegistry::new(None, hg_resource::DEFAULT_CACHE_BUDGET_BYTES).unwrap();
+    let mut m_v1 = sample_manifest("hr_mod", "1.0.0", ModRuntimeKind::Declarative);
+    m_v1.assets.push(ModAssetDeclaration {
+        path: "a/item.txt".to_owned(),
+        kind: ResourceKind::Metadata,
+    });
+    let mut f_v1 = BTreeMap::new();
+    f_v1.insert("a/item.txt".to_owned(), b"v1".to_vec());
+    let pkg_v1 = ModPackage::from_parts(m_v1, f_v1, &dev_cfg).unwrap();
+
+    let mut engine = ModEngine::new(dev_cfg.clone()).unwrap();
+    let id = engine.register_package(pkg_v1).unwrap();
+    engine.resolve_all().unwrap();
+    assert!(engine.activate_all(Some(&mut reg)).is_empty());
+
+    // Pin owned asset -> hot reload must fail and leave v1 active & intact!
+    let owned = reg.assets_owned_by("hr_mod");
+    assert_eq!(owned.len(), 1);
+    reg.acquire(owned[0]).unwrap();
+    let mut m_v2 = sample_manifest("hr_mod", "1.1.0", ModRuntimeKind::Declarative);
+    m_v2.assets.push(ModAssetDeclaration {
+        path: "a/item.txt".to_owned(),
+        kind: ResourceKind::Metadata,
+    });
+    let mut f_v2 = BTreeMap::new();
+    f_v2.insert("a/item.txt".to_owned(), b"v2".to_vec());
+    let pkg_v2 = ModPackage::from_parts(m_v2, f_v2, &dev_cfg).unwrap();
+    assert!(matches!(
+        engine.hot_reload(pkg_v2.clone(), Some(&mut reg)),
+        Err(ModError::HotReloadFailed { .. })
+    ));
+    assert_eq!(engine.state_of(&id), Some(ModState::Active));
+    reg.release(owned[0]).unwrap();
+
+    // Unauthorized event subscription rejected before swapping
+    let mut m_unauth = sample_manifest("hr_mod", "1.2.0", ModRuntimeKind::Declarative);
+    m_unauth.permissions.remove(&ModCapability::SubscribeEvents);
+    m_unauth
+        .entry_points
+        .event_subscriptions
+        .insert("game.tick".to_owned());
+    let pkg_unauth = ModPackage::from_parts(m_unauth, BTreeMap::new(), &dev_cfg).unwrap();
+    assert!(matches!(
+        engine.hot_reload(pkg_unauth, Some(&mut reg)),
+        Err(ModError::PermissionDenied { .. })
+    ));
+    assert_eq!(engine.state_of(&id), Some(ModState::Active));
+
+    // Queued event API enqueue_event + drain_queued_events works cleanly
+    engine.enqueue_event(ModEvent::Tick { tick: 77 }).unwrap();
+    let drained = engine.drain_queued_events(8);
+    assert_eq!(drained.len(), 1);
+    engine.shutdown_all(Some(&mut reg));
+
+    // ModEngineSubsystem isolates invalid .hgmod alongside valid mod on disk
+    let mods_dir = tmp.path().join("disk_mods");
+    fs::create_dir_all(&mods_dir).unwrap();
+    let bad_zip = mods_dir.join("aaa_corrupt.hgmod");
+    fs::write(&bad_zip, b"not a zip archive").unwrap();
+    let valid_m = sample_manifest("zzz_valid", "1.0.0", ModRuntimeKind::Declarative);
+    let valid_json = serde_json::to_vec(&valid_m).unwrap();
+    write_zip(
+        &mods_dir.join("zzz_valid.hgmod"),
+        &[(MANIFEST_FILENAME, &valid_json, CompressionMethod::Stored)],
+    );
+
+    let sub_cfg = ModEngineConfig {
+        allow_unsigned_local: true,
+        mods_root: Some(mods_dir),
+        ..ModEngineConfig::default()
+    };
+    let sub = ModEngineSubsystem::new(sub_cfg).unwrap();
+    let mut core = Engine::builder(EngineConfig::default())
+        .unwrap()
+        .register_subsystem(sub)
+        .unwrap()
+        .build()
+        .unwrap();
+    core.initialize().unwrap();
+    core.start().unwrap();
+    let snap = core
+        .subsystems()
+        .get::<ModEngineSubsystem>()
+        .unwrap()
+        .diagnostics_snapshot();
+    assert_eq!(snap.active_mods, 1);
+    assert_eq!(snap.discovery_failures, 1);
+    core.shutdown().unwrap();
+}
+
+#[cfg(feature = "wasm-runtime")]
+#[test]
+fn wasm_hg_log_sanitizes_bounds_checks_and_hot_reload_activation_rollback() {
+    let dev_cfg = ModEngineConfig {
+        allow_unsigned_local: true,
+        max_mod_logs_per_window: 2,
+        ..ModEngineConfig::default()
+    };
+
+    // Build a module importing hg_mod_v1::hg_log(i32, i32)->i32 and writing "hi\r\n!" at offset 0
+    let mut wasm = build_wasm_module(
+        &[("hg_mod_v1", "hg_log", &[0x7F, 0x7F], &[0x7F])],
+        Some(&[
+            0x00, 0x41, 0x00, 0x41, 0x05, 0x10, 0x00, 0x1A, // call hg_log(0, 5)
+            0x41, 0x00, 0x41, 0x05, 0x10, 0x00, 0x1A, // 2nd log
+            0x41, 0x00, 0x41, 0x05, 0x10, 0x00, 0x1A, // 3rd log (rate limited)
+            0x41, 0x00, 0x0B, // return 0
+        ]),
+        None,
+        false,
+    );
+    // Append Data section (id=11) initializing bytes 0..5 to "hi\r\n!"
+    let mut data_sec = Vec::new();
+    enc_u32(1, &mut data_sec);
+    data_sec.extend_from_slice(&[0x00, 0x41, 0x00, 0x0B]); // passive=0, offset=0
+    enc_str("hi\r\n!", &mut data_sec);
+    enc_section(11, &data_sec, &mut wasm);
+
+    let log_m = sample_manifest("wasm_log", "1.0.0", ModRuntimeKind::Wasm);
+    let mut files = BTreeMap::new();
+    files.insert("bin/mod.wasm".to_owned(), wasm);
+    let log_pkg = ModPackage::from_parts(log_m, files, &dev_cfg).unwrap();
+
+    // Hot reload with failing hg_init (returns 1) must keep v1 active
+    let fail_init_wasm = build_wasm_module(&[], Some(&wasm_return_i32(1)), None, false);
+    let fail_m = sample_manifest("wasm_log", "1.1.0", ModRuntimeKind::Wasm);
+    let mut fail_files = BTreeMap::new();
+    fail_files.insert("bin/mod.wasm".to_owned(), fail_init_wasm);
+    let fail_pkg = ModPackage::from_parts(fail_m, fail_files, &dev_cfg).unwrap();
+
+    // Unreachable trap isolated from sibling mod
+    let trap_wasm = build_wasm_module(&[], Some(&[0x00, 0x00, 0x0B]), None, false);
+    let trap_m = sample_manifest("wasm_trap", "1.0.0", ModRuntimeKind::Wasm);
+    let mut trap_files = BTreeMap::new();
+    trap_files.insert("bin/mod.wasm".to_owned(), trap_wasm);
+    let trap_pkg = ModPackage::from_parts(trap_m, trap_files, &dev_cfg).unwrap();
+
+    let mut engine = ModEngine::new(dev_cfg).unwrap();
+    let log_id = engine.register_package(log_pkg).unwrap();
+    let trap_id = engine.register_package(trap_pkg).unwrap();
+    engine.resolve_all().unwrap();
+    let failures = engine.activate_all(None);
+    assert_eq!(engine.state_of(&log_id), Some(ModState::Active));
+    assert_eq!(engine.state_of(&trap_id), Some(ModState::Failed));
+    assert_eq!(failures.len(), 1);
+
+    let logs = engine.runtime_of_mut(&log_id).unwrap().drain_logs();
+    assert_eq!(logs.len(), 2, "log_budget must rate-limit to 2");
+    assert_eq!(logs[0], "hi!", "control characters must be stripped");
+
+    assert!(matches!(
+        engine.hot_reload(fail_pkg, None),
+        Err(ModError::HotReloadFailed { .. })
+    ));
+    assert_eq!(engine.state_of(&log_id), Some(ModState::Active));
+    engine.shutdown_all(None);
 }

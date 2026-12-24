@@ -129,6 +129,9 @@ impl RuntimeServerState {
         let networking_sub =
             hg_networking::NetworkingEngineSubsystem::new(hg_networking::NetworkConfig::default())
                 .expect("valid default networking subsystem");
+        // Mounted with fail-closed defaults (`allow_unsigned_local: false`, `mods_root: None`).
+        // Host-level ResourceRegistry ownership wiring is coordinated via ModEngine APIs because
+        // hg-core::Subsystem callbacks do not hold simultaneous &mut borrows to sibling subsystems.
         let mod_sub =
             hg_mod_engine::ModEngineSubsystem::new(hg_mod_engine::ModEngineConfig::default())
                 .expect("valid default mod engine subsystem");

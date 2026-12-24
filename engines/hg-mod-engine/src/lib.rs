@@ -50,7 +50,7 @@ pub use config::{
     DEFAULT_MAX_MODS, DEFAULT_MAX_MOD_LOGS_PER_WINDOW, DEFAULT_MAX_PACKAGE_BYTES,
     DEFAULT_MAX_UNCOMPRESSED_BYTES, DEFAULT_MAX_WASM_MODULE_BYTES, DEFAULT_WASM_FUEL_PER_CALL,
     DEFAULT_WASM_MAX_MEMORY_BYTES, DEFAULT_WASM_MAX_TABLE_ELEMENTS, HG_ENGINE_VERSION,
-    MOD_API_VERSION, MOD_PACKAGE_FORMAT_VERSION,
+    MAX_WASM_FUEL_PER_CALL, MOD_API_VERSION, MOD_PACKAGE_FORMAT_VERSION,
 };
 pub use dependency::{resolve_dependencies, ResolutionPlan};
 pub use diagnostics::{sanitize_mod_log, ModEngineDiagnosticsSnapshot, ModStatusSnapshot};
@@ -72,7 +72,8 @@ pub use networking::{
     MAX_MOD_HANDSHAKE_BYTES, MAX_MOD_HANDSHAKE_ENTRIES, MOD_NET_MAGIC, MOD_NET_VERSION,
 };
 pub use package::{
-    compute_canonical_tree_digest, discover_packages, install_archive, uninstall_mod, ModPackage,
+    compute_canonical_tree_digest, discover_packages, discover_packages_isolated, install_archive,
+    uninstall_mod, DiscoveryOutcome, ModPackage,
 };
 pub use permissions::{ModCapability, ModPermissions};
 pub use resources::{

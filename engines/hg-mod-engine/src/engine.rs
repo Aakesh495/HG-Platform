@@ -23,7 +23,9 @@ use crate::identity::ModId;
 use crate::lifecycle::{ModLifecycleEvent, ModState};
 use crate::manifest::ModRuntimeKind;
 use crate::networking::ModCompatibilityList;
-use crate::package::{discover_packages, ModPackage};
+use crate::package::{
+    discover_packages, discover_packages_isolated, ensure_package_trust, ModPackage,
+};
 use crate::permissions::{ModCapability, ModPermissions};
 use crate::resources::{register_package_assets, unregister_mod_assets};
 use crate::runtime::declarative::DeclarativeRuntime;
@@ -57,6 +59,7 @@ pub struct ModEngine {
     load_order: Vec<ModId>,
     events: ModEventDispatcher,
     lifecycle_history: VecDeque<ModLifecycleEvent>,
+    discovery_failures: VecDeque<(String, String)>,
     dependency_resolution_us: u64,
     last_load_duration_us: u64,
     current_tick: u64,
@@ -86,6 +89,7 @@ impl ModEngine {
             load_order: Vec::new(),
             events,
             lifecycle_history: VecDeque::with_capacity(MAX_LIFECYCLE_HISTORY),
+            discovery_failures: VecDeque::new(),
             dependency_resolution_us: 0,
             last_load_duration_us: 0,
             current_tick: 0,
@@ -117,6 +121,7 @@ impl ModEngine {
     /// Registers a pre-validated [`ModPackage`] in [`ModState::Validated`].
     pub fn register_package(&mut self, package: ModPackage) -> ModResult<ModId> {
         let mod_id = package.manifest.id.clone();
+        ensure_package_trust(&self.config, mod_id.as_str(), package.is_signed())?;
         if self.mods.contains_key(&mod_id) {
             return Err(ModError::DuplicateMod(mod_id));
         }
@@ -166,6 +171,36 @@ impl ModEngine {
             ids.push(self.register_package(pkg)?);
         }
         Ok(ids)
+    }
+
+    /// Discovers and registers valid packages beneath `root`, isolating malformed or rejected
+    /// packages into redacted diagnostic records rather than aborting valid mods.
+    pub fn discover_from_dir_isolated(&mut self, root: &Path) -> ModResult<(Vec<ModId>, usize)> {
+        let (packages, disc_failures) = discover_packages_isolated(root, &self.config)?;
+        let mut failure_count = 0usize;
+        for (label, err) in disc_failures {
+            tracing::warn!(target: "hg_mod_engine", package = %label, error = %err, "Isolated invalid mod package during discovery");
+            self.record_discovery_failure(label, err.to_string());
+            failure_count += 1;
+        }
+        let mut ids = Vec::with_capacity(packages.len());
+        for pkg in packages {
+            let label = pkg.manifest.id.as_str().to_owned();
+            match self.register_package(pkg) {
+                Ok(id) => ids.push(id),
+                Err(err) => {
+                    tracing::warn!(target: "hg_mod_engine", package = %label, error = %err, "Isolated rejected mod package during registration");
+                    self.record_discovery_failure(label, err.to_string());
+                    failure_count += 1;
+                }
+            }
+        }
+        Ok((ids, failure_count))
+    }
+
+    /// Returns redacted discovery failure records `(entry_name_or_mod_id, reason)`.
+    pub fn discovery_failures(&self) -> Vec<(String, String)> {
+        self.discovery_failures.iter().cloned().collect()
     }
 
     /// Resolves dependencies across all currently registered mods deterministically and
@@ -352,6 +387,30 @@ impl ModEngine {
         })
     }
 
+    /// Enqueues a [`ModEvent`] onto the bounded queue for deferred dispatch via
+    /// [`Self::drain_queued_events`].
+    pub fn enqueue_event(&mut self, event: ModEvent) -> ModResult<()> {
+        self.events.enqueue(event)
+    }
+
+    /// Drains up to `max_events` queued events and dispatches each deterministically.
+    pub fn drain_queued_events(&mut self, max_events: usize) -> Vec<DispatchReport> {
+        let mut reports = Vec::new();
+        for _ in 0..max_events {
+            let Some(ev) = self.events.pop_next() else {
+                break;
+            };
+            match self.dispatch_event(&ev) {
+                Ok(r) => reports.push(r),
+                Err(e) => {
+                    tracing::warn!(target: "hg_mod_engine", error = %e, "Queued mod event dispatch stopped");
+                    break;
+                }
+            }
+        }
+        reports
+    }
+
     /// Advances the simulation tick counter and dispatches a [`ModEvent::Tick`] event.
     pub fn step_tick(&mut self, tick: u64) -> ModResult<DispatchReport> {
         self.current_tick = tick;
@@ -366,6 +425,7 @@ impl ModEngine {
         resources: Option<&mut ResourceRegistry>,
     ) -> ModResult<HotReloadReport> {
         let mod_id = replacement.manifest.id.clone();
+        ensure_package_trust(&self.config, mod_id.as_str(), replacement.is_signed())?;
         let (old_pkg, old_state, old_resources_len) = {
             let entry = self
                 .mods
@@ -393,6 +453,15 @@ impl ModEngine {
             &replacement.manifest.permissions,
             &self.config.allowed_capabilities,
         )?;
+        // Enforce SubscribeEvents before preparing or mutating any active state.
+        if !replacement
+            .manifest
+            .entry_points
+            .event_subscriptions
+            .is_empty()
+        {
+            new_perms.require(&mod_id, ModCapability::SubscribeEvents)?;
+        }
         let mut new_ctx = ModContext::new(
             mod_id.clone(),
             new_perms.clone(),
@@ -424,18 +493,43 @@ impl ModEngine {
             });
         }
 
-        // Swap owned resources cleanly (unregister old, register new; restore old on failure).
+        // Swap owned resources cleanly: abort BEFORE mutating active mod if old assets are pinned.
         let mut new_asset_ids = Vec::new();
         if let Some(reg) = resources {
-            let _ = unregister_mod_assets(reg, &mod_id);
+            if let Err(err) = unregister_mod_assets(reg, &mod_id) {
+                let _ = new_rt.unload(&mut new_ctx);
+                return Err(ModError::HotReloadFailed {
+                    mod_id,
+                    reason: format!(
+                        "cannot remove previous owned resources (old mod preserved): {err}"
+                    ),
+                });
+            }
             match register_package_assets(reg, &replacement, &new_perms) {
                 Ok(ids) => new_asset_ids = ids,
                 Err(err) => {
-                    let _ = register_package_assets(reg, &old_pkg, &self.mods[&mod_id].permissions);
+                    let old_perms = self.mods[&mod_id].permissions.clone();
+                    let rollback_note = match register_package_assets(reg, &old_pkg, &old_perms) {
+                        Ok(restored) => {
+                            if let Some(entry) = self.mods.get_mut(&mod_id) {
+                                entry.owned_resources = restored;
+                            }
+                            "old assets restored".to_owned()
+                        }
+                        Err(rb_err) => {
+                            tracing::error!(target: "hg_mod_engine", mod_id = %mod_id, error = %rb_err, "Hot reload asset rollback failed");
+                            if let Some(entry) = self.mods.get_mut(&mod_id) {
+                                entry.owned_resources.clear();
+                                entry.last_error =
+                                    Some(format!("hot reload rollback failed: {rb_err}"));
+                            }
+                            format!("ASSET ROLLBACK FAILED: {rb_err}")
+                        }
+                    };
                     let _ = new_rt.unload(&mut new_ctx);
                     return Err(ModError::HotReloadFailed {
                         mod_id,
-                        reason: format!("asset re-registration failed (old mod preserved): {err}"),
+                        reason: format!("asset re-registration failed ({rollback_note}): {err}"),
                     });
                 }
             }
@@ -444,10 +538,8 @@ impl ModEngine {
         // Unload old runtime and replace subscriptions atomically.
         self.events.remove_owner(&mod_id);
         for topic in &replacement.manifest.entry_points.event_subscriptions {
-            if new_perms.has(ModCapability::SubscribeEvents) {
-                self.events
-                    .subscribe(mod_id.clone(), topic.clone(), 0, false);
-            }
+            self.events
+                .subscribe(mod_id.clone(), topic.clone(), 0, false);
         }
         let prev_version = old_pkg.manifest.version;
         let new_version = replacement.manifest.version.clone();
@@ -547,6 +639,7 @@ impl ModEngine {
         let mut total_res = 0usize;
         let mut mods = Vec::with_capacity(self.mods.len());
 
+        let all_subs = self.events.matching_subscriptions("*");
         for entry in self.mods.values() {
             if entry.state == ModState::Active {
                 active_mods += 1;
@@ -561,6 +654,10 @@ impl ModEngine {
             total_fuel = total_fuel.saturating_add(usage.fuel_consumed);
             total_mem = total_mem.saturating_add(usage.memory_bytes);
             total_res += entry.owned_resources.len();
+            let event_subscriptions = all_subs
+                .iter()
+                .filter(|s| s.owner == entry.package.manifest.id)
+                .count();
             mods.push(ModStatusSnapshot {
                 id: entry.package.manifest.id.clone(),
                 version: entry.package.manifest.version.clone(),
@@ -571,12 +668,7 @@ impl ModEngine {
                 fuel_consumed: usage.fuel_consumed,
                 trap_count: usage.trap_count,
                 owned_resources: entry.owned_resources.len(),
-                event_subscriptions: self
-                    .events
-                    .matching_subscriptions("*")
-                    .iter()
-                    .filter(|s| s.owner == entry.package.manifest.id)
-                    .count(),
+                event_subscriptions,
                 last_error: entry.last_error.clone(),
             });
         }
@@ -586,6 +678,7 @@ impl ModEngine {
             installed_mods: self.mods.len(),
             active_mods,
             failed_mods,
+            discovery_failures: self.discovery_failures.len(),
             dependency_resolution_us: self.dependency_resolution_us,
             last_load_duration_us: self.last_load_duration_us,
             total_fuel_consumed: total_fuel,
@@ -641,6 +734,13 @@ impl ModEngine {
         }
     }
 
+    fn record_discovery_failure(&mut self, label: String, reason: String) {
+        if self.discovery_failures.len() >= MAX_LIFECYCLE_HISTORY {
+            self.discovery_failures.pop_front();
+        }
+        self.discovery_failures.push_back((label, reason));
+    }
+
     fn record_transition(
         &mut self,
         mod_id: &ModId,
@@ -674,6 +774,13 @@ struct ModPerfGauges {
 }
 
 /// Managed `hg-core::Subsystem` wrapping [`ModEngine`].
+///
+/// ## `ResourceRegistry` Wiring Note
+/// `hg-core::Subsystem` callbacks do not receive simultaneous mutable borrows to sibling
+/// subsystems, so [`ModEngineSubsystem::start`] and [`ModEngineSubsystem::shutdown`] invoke
+/// `activate_all(None)` / `shutdown_all(None)`. Hosts that need automatic mod-asset
+/// registration inside `hg-resource::ResourceRegistry` should coordinate via
+/// [`ModEngine::activate_all`] / [`ModEngine::shutdown_all`] directly (passing `Some(&mut reg)`).
 pub struct ModEngineSubsystem {
     engine: ModEngine,
     reserved_bytes: u64,
@@ -792,15 +899,20 @@ impl Subsystem for ModEngineSubsystem {
     fn init(&mut self, ctx: &mut SubsystemContext<'_>) -> EngineResult<()> {
         if let Some(root) = self.engine.config.mods_root.clone() {
             if root.exists() {
-                let _ = self
-                    .engine
-                    .discover_from_dir(&root)
-                    .map_err(|e| EngineError::Failed {
-                        message: e.to_string(),
-                    })?;
-                let _ = self.engine.resolve_all().map_err(|e| EngineError::Failed {
-                    message: e.to_string(),
-                })?;
+                if let Err(err) = self.engine.discover_from_dir_isolated(&root) {
+                    tracing::warn!(target: "hg_mod_engine", error = %err, "Mod discovery root rejected");
+                    self.engine
+                        .record_discovery_failure("mods_root".to_owned(), err.to_string());
+                }
+                if !self.engine.mods.is_empty() {
+                    if let Err(err) = self.engine.resolve_all() {
+                        self.refresh_budget(ctx);
+                        self.sync_gauges(ctx);
+                        return Err(EngineError::Failed {
+                            message: err.to_string(),
+                        });
+                    }
+                }
             }
         }
         self.refresh_budget(ctx);
@@ -809,7 +921,15 @@ impl Subsystem for ModEngineSubsystem {
     }
 
     fn start(&mut self, ctx: &mut SubsystemContext<'_>) -> EngineResult<()> {
-        let _failures = self.engine.activate_all(None);
+        let failures = self.engine.activate_all(None);
+        for (mod_id, err) in &failures {
+            tracing::warn!(
+                target: "hg_mod_engine",
+                mod_id = %mod_id,
+                error = %err,
+                "Mod failed activation and was isolated"
+            );
+        }
         let _ = self.engine.dispatch_event(&ModEvent::GameInitialized);
         self.refresh_budget(ctx);
         self.sync_gauges(ctx);

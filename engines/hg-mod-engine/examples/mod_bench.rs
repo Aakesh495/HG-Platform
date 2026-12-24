@@ -75,7 +75,12 @@ const BENCH_WASM: &[u8] = &[
 
 fn main() {
     const RUNS: usize = 5;
-    let cfg = ModEngineConfig::default().validate().unwrap();
+    let cfg = ModEngineConfig {
+        allow_unsigned_local: true,
+        ..ModEngineConfig::default()
+    }
+    .validate()
+    .unwrap();
     let sample_m = make_manifest("bench_alpha", ModRuntimeKind::Declarative, None);
     let sample_json = serde_json::to_vec(&sample_m).unwrap();
 
