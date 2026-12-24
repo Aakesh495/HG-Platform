@@ -98,6 +98,59 @@ pub fn apply_mod_profile_entries(mods_dir: &Path, entries: &[ModProfileEntry]) -
     Ok(performed.len())
 }
 
+/// Applies a mod profile with fail-safe pre-switch backup semantics.
+///
+/// When `backups_dir` is `Some(dir)`, a verified snapshot is created **before** touching any mod
+/// file. If backup creation fails, the switch is aborted immediately with an error and `mods_dir`
+/// remains untouched.
+pub fn apply_mod_profile_with_backup(
+    game_dir: &Path,
+    mods_dir: &Path,
+    backups_dir: Option<(&Path, &str)>,
+    entries: &[ModProfileEntry],
+) -> Result<(usize, Option<std::path::PathBuf>)> {
+    let backup_path = if let Some((bdir, label)) = backups_dir {
+        let p = crate::mod_manager::installer::create_backup_snapshot(
+            game_dir,
+            bdir,
+            label,
+            crate::mod_manager::installer::DEFAULT_MAX_BACKUP_SNAPSHOTS,
+        )
+        .map_err(|e| anyhow!("Pre-switch backup failed (profile switch aborted): {e}"))?;
+        Some(p)
+    } else {
+        None
+    };
+    let changed = apply_mod_profile_entries(mods_dir, entries)?;
+    Ok((changed, backup_path))
+}
+
+/// Safely imports a local `.jar` mod file into `mods_dir`.
+///
+/// Validates extension, safe leaf filename, archive integrity (no zip-slip/symlinks/corruption),
+/// size bounds, and refuses to overwrite an existing file silently.
+pub fn import_local_mod_jar(src_jar: &Path, mods_dir: &Path) -> Result<std::path::PathBuf> {
+    let file_name = src_jar
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("Invalid mod file path"))?;
+    validate_jar_leaf_name(file_name)?;
+    if !src_jar.is_file() {
+        return Err(anyhow!("Source JAR file not found: {}", src_jar.display()));
+    }
+    crate::security::verify_zip_integrity(src_jar, MAX_MRPACK_ENTRIES, MAX_MRPACK_TOTAL_BYTES)?;
+
+    fs::create_dir_all(mods_dir)?;
+    let dest = mods_dir.join(file_name);
+    if dest.exists() || mods_dir.join(format!("{file_name}.disabled")).exists() {
+        return Err(anyhow!(
+            "A mod named '{file_name}' already exists in this instance"
+        ));
+    }
+    fs::copy(src_jar, &dest)?;
+    Ok(dest)
+}
+
 /// Restores a backup zip archive into `target_dir` using staged extraction and atomic swap.
 /// Existing contents are preserved intact if validation or extraction fails.
 pub fn restore_backup_archive(zip_path: &Path, target_dir: &Path) -> Result<usize> {
@@ -263,7 +316,102 @@ mod tests {
             .unwrap()
             .is_empty());
 
+        db.rename_mod_profile("mp-1", "Performance Copy").unwrap();
+        assert_eq!(
+            db.list_mod_profiles("inst-1").unwrap()[0].name,
+            "Performance Copy"
+        );
+        let cloned = ModProfile {
+            id: "mp-2".to_owned(),
+            installation_id: "inst-1".to_owned(),
+            name: "Performance Copy (Clone)".to_owned(),
+            created_at: 2,
+            updated_at: 2,
+        };
+        db.save_mod_profile_with_entries(&cloned, &db.get_mod_profile_entries("mp-1").unwrap())
+            .unwrap();
+        assert_eq!(db.list_mod_profiles("inst-1").unwrap().len(), 2);
+
         db.delete_mod_profile("mp-1").unwrap();
+        db.delete_mod_profile("mp-2").unwrap();
         assert!(db.list_mod_profiles("inst-1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_local_mod_jar_validates_archive_and_prevents_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods = dir.path().join("mods");
+        let good = dir.path().join("example.jar");
+        {
+            let f = fs::File::create(&good).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("fabric.mod.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(br#"{"id":"example"}"#).unwrap();
+            zw.finish().unwrap();
+        }
+        let copied = import_local_mod_jar(&good, &mods).unwrap();
+        assert!(copied.is_file());
+        // Duplicate import rejected (no silent overwrite).
+        assert!(import_local_mod_jar(&good, &mods).is_err());
+
+        // Corrupt non-zip `.jar` rejected.
+        let bad = dir.path().join("corrupt.jar");
+        fs::write(&bad, b"not-a-jar").unwrap();
+        assert!(import_local_mod_jar(&bad, &mods).is_err());
+        assert!(!mods.join("corrupt.jar").exists());
+    }
+
+    #[test]
+    fn apply_mod_profile_with_backup_aborts_on_backup_failure_and_previews_without_mutating() {
+        let dir = tempfile::tempdir().unwrap();
+        let game_dir = dir.path().join("game");
+        let mods = game_dir.join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let write_jar = |name: &str, body: &[u8]| {
+            let f = fs::File::create(mods.join(name)).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("fabric.mod.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(body).unwrap();
+            zw.finish().unwrap();
+        };
+        write_jar("api.jar", br#"{"id":"api","version":"1.0.0","depends":{}}"#);
+        write_jar(
+            "app.jar",
+            br#"{"id":"app","version":"1.0.0","depends":{"api":">=1.0.0"}}"#,
+        );
+
+        let entries = vec![
+            ModProfileEntry {
+                file_name: "api.jar".to_owned(),
+                enabled: false,
+            },
+            ModProfileEntry {
+                file_name: "app.jar".to_owned(),
+                enabled: true,
+            },
+        ];
+
+        // Preview flags missing `api` WITHOUT disabling `api.jar` on disk.
+        let preview = crate::mod_manager::dependencies::scan_local_mod_dependencies_for_profile(
+            &mods, &entries,
+        );
+        assert_eq!(preview.report.missing_dependencies.len(), 1);
+        assert!(mods.join("api.jar").is_file());
+        assert!(!mods.join("api.jar.disabled").exists());
+
+        // Passing a missing game dir forces backup failure; switch MUST abort cleanly.
+        let missing_game = dir.path().join("nonexistent-game");
+        let bdir = dir.path().join("backups");
+        let err = apply_mod_profile_with_backup(
+            &missing_game,
+            &mods,
+            Some((&bdir, "pre-test")),
+            &entries,
+        );
+        assert!(err.is_err());
+        assert!(mods.join("api.jar").is_file());
+        assert!(!mods.join("api.jar.disabled").exists());
     }
 }

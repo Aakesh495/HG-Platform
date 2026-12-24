@@ -662,7 +662,7 @@ fn render_perf_mod_row(
     ui.add_space(3.0);
 }
 
-fn render_telemetry_history_card(ui: &mut Ui, state: &AppState, pal: &HgPalette) {
+fn render_telemetry_history_card(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
     card_frame(pal).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
@@ -676,6 +676,110 @@ fn render_telemetry_history_card(ui: &mut Ui, state: &AppState, pal: &HgPalette)
                 .color(pal.text),
             );
             metric_badge(ui, MetricKind::Measured, pal);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if secondary_button(ui, "Export JSON...", Vec2::new(112.0, 26.0), pal).clicked() {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name("hg-perf-diagnostics.json")
+                        .add_filter("JSON", &["json"])
+                        .save_file()
+                    {
+                        let summary = state.telemetry_history.summarize();
+                        let sessions = state.perf_sessions_cache.clone();
+                        let cpu_freq_mhz = if state.cpu_freq_checked {
+                            state.cpu_freq_mhz
+                        } else {
+                            hg_hardware::detect_cpu_frequency_mhz()
+                        };
+                        let payload = serde_json::json!({
+                            "exportedAtMs": hg_logging::unix_millis_now(),
+                            "hardware": state.hardware,
+                            "cpuFrequencyMhz": cpu_freq_mhz,
+                            "liveSummary": summary,
+                            "savedSessions": sessions,
+                            "sensorSupport": {
+                                "cpuAndRam": "measured",
+                                "cpuFrequency": if cpu_freq_mhz.is_some() { "measured" } else { "unsupported" },
+                                "liveGpuUtilization": "unsupported",
+                                "temperatures": "unsupported",
+                                "thirdPartyGameFps": "unsupported"
+                            }
+                        });
+                        match serde_json::to_string_pretty(&payload)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|s| std::fs::write(&dest, s).map_err(anyhow::Error::from))
+                        {
+                            Ok(()) => state.notify("Exported performance diagnostics JSON.", false),
+                            Err(e) => state.notify(format!("Export failed: {e}"), true),
+                        }
+                    }
+                }
+                if secondary_button(ui, "Save Session", Vec2::new(104.0, 26.0), pal).clicked() {
+                    let summary = state.telemetry_history.summarize();
+                    if summary.sample_count == 0 {
+                        state.notify("No telemetry samples collected yet.", true);
+                    } else {
+                        let now = hg_logging::unix_millis_now();
+                        let (win_start, win_end) = state.telemetry_history.window_bounds_ms();
+                        let notes = state.perf_session_notes_input.trim();
+                        let session = hg_platform_core::PerfSessionDto {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            target_kind: "system".to_owned(),
+                            target_id: "host".to_owned(),
+                            target_name: state.hardware.cpu_model.clone(),
+                            started_at: win_start.unwrap_or(now),
+                            ended_at: win_end.unwrap_or(now),
+                            sample_count: summary.sample_count,
+                            avg_cpu_percent: summary.avg_cpu_percent,
+                            peak_cpu_percent: summary.peak_cpu_percent,
+                            avg_ram_used_mb: summary.avg_ram_used_mb,
+                            peak_ram_used_mb: summary.peak_ram_used_mb,
+                            notes: if notes.is_empty() {
+                                Some("Saved from Performance Center".to_owned())
+                            } else {
+                                Some(notes.to_owned())
+                            },
+                        };
+                        match state.db.insert_perf_session(&session) {
+                            Ok(()) => {
+                                state.perf_session_notes_input.clear();
+                                state.refresh_perf_sessions();
+                                state.notify(
+                                    format!(
+                                        "Saved session ({} samples, avg CPU {:.1}%).",
+                                        summary.sample_count, summary.avg_cpu_percent
+                                    ),
+                                    false,
+                                );
+                            }
+                            Err(e) => state.notify(format!("Session save failed: {e}"), true),
+                        }
+                    }
+                }
+                if secondary_button(
+                    ui,
+                    if state.cpu_freq_loading {
+                        "Measuring..."
+                    } else {
+                        "Measure CPU Freq"
+                    },
+                    Vec2::new(132.0, 26.0),
+                    pal,
+                )
+                .clicked()
+                    && !state.cpu_freq_loading
+                {
+                    state.cpu_freq_loading = true;
+                    let tx = state.tx.clone();
+                    state.runtime.spawn(async move {
+                        let freq =
+                            tokio::task::spawn_blocking(hg_hardware::detect_cpu_frequency_mhz)
+                                .await
+                                .ok()
+                                .flatten();
+                        let _ = tx.send(AppEvent::CpuFreqMeasured(freq));
+                    });
+                }
+            });
         });
         ui.add_space(6.0);
 
@@ -686,6 +790,191 @@ fn render_telemetry_history_card(ui: &mut Ui, state: &AppState, pal: &HgPalette)
             paint_sparkline(&mut cols[0], "CPU Usage %", &cpu_vals, pal.accent, pal);
             paint_sparkline(&mut cols[1], "RAM Usage %", &ram_vals, pal.info, pal);
         });
+
+        let summary = state.telemetry_history.summarize();
+        if summary.sample_count > 0 {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Window Summary: Avg CPU {:.1}% (Peak {:.1}%) • Avg RAM {} MB (Peak {} MB)",
+                    summary.avg_cpu_percent,
+                    summary.peak_cpu_percent,
+                    summary.avg_ram_used_mb,
+                    summary.peak_ram_used_mb,
+                ))
+                .small()
+                .color(pal.muted),
+            );
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("CPU Frequency:").small().color(pal.muted));
+            if state.cpu_freq_loading {
+                ui.label(RichText::new("Measuring...").small().color(pal.muted));
+            } else if !state.cpu_freq_checked {
+                ui.label(
+                    RichText::new("Click 'Measure CPU Freq' (on-demand)")
+                        .small()
+                        .color(pal.muted),
+                );
+            } else if let Some(mhz) = state.cpu_freq_mhz {
+                ui.label(
+                    RichText::new(format!("{mhz} MHz"))
+                        .small()
+                        .strong()
+                        .color(pal.text),
+                );
+                metric_badge(ui, MetricKind::Measured, pal);
+            } else {
+                ui.label(
+                    RichText::new("Unavailable on this platform/driver")
+                        .small()
+                        .color(pal.muted),
+                );
+                metric_badge(ui, MetricKind::Unsupported, pal);
+            }
+            ui.add_space(12.0);
+            ui.label(RichText::new("Session note:").small().color(pal.muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.perf_session_notes_input)
+                    .hint_text("Optional note for saved session")
+                    .desired_width(210.0),
+            );
+        });
+
+        // Cached saved sessions list (zero per-frame SQLite queries; all saved sessions accessible!)
+        if !state.perf_sessions_cache.is_empty() {
+            let sessions = state.perf_sessions_cache.clone();
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(format!("Saved Performance Sessions ({})", sessions.len()))
+                .id_salt("perf_sessions_list")
+                .default_open(sessions.len() <= 5)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("perf_sessions_scroll")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for s in sessions {
+                                ui.horizontal_wrapped(|ui| {
+                                    let is_editing = state
+                                        .editing_perf_session
+                                        .as_ref()
+                                        .is_some_and(|(id, _)| id == &s.id);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} • {} samples • Avg CPU {:.1}% / Peak {:.1}% • Peak RAM {} MB",
+                                            hg_logging::format_unix_millis_utc(s.ended_at),
+                                            s.sample_count,
+                                            s.avg_cpu_percent,
+                                            s.peak_cpu_percent,
+                                            s.peak_ram_used_mb
+                                        ))
+                                        .small()
+                                        .color(pal.text),
+                                    );
+                                    if is_editing {
+                                        if let Some((_, mut note_draft)) =
+                                            state.editing_perf_session.clone()
+                                        {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut note_draft)
+                                                    .desired_width(180.0),
+                                            );
+                                            let mut done = false;
+                                            if primary_button(
+                                                ui,
+                                                "Save",
+                                                Vec2::new(54.0, 22.0),
+                                                pal,
+                                            )
+                                            .clicked()
+                                            {
+                                                let trimmed = note_draft.trim();
+                                                let opt = (!trimmed.is_empty()).then_some(trimmed);
+                                                match state
+                                                    .db
+                                                    .update_perf_session_notes(&s.id, opt)
+                                                {
+                                                    Ok(()) => {
+                                                        state.refresh_perf_sessions();
+                                                        state.notify(
+                                                            "Updated session notes.",
+                                                            false,
+                                                        );
+                                                        done = true;
+                                                    }
+                                                    Err(e) => state.notify(
+                                                        format!("Note update failed: {e}"),
+                                                        true,
+                                                    ),
+                                                }
+                                            }
+                                            if secondary_button(
+                                                ui,
+                                                "Cancel",
+                                                Vec2::new(62.0, 22.0),
+                                                pal,
+                                            )
+                                            .clicked()
+                                            {
+                                                done = true;
+                                            }
+                                            state.editing_perf_session = if done {
+                                                None
+                                            } else {
+                                                Some((s.id.clone(), note_draft))
+                                            };
+                                        }
+                                    } else {
+                                        if let Some(n) = &s.notes {
+                                            ui.label(
+                                                RichText::new(format!("({n})"))
+                                                    .small()
+                                                    .color(pal.muted),
+                                            );
+                                        }
+                                        if secondary_button(
+                                            ui,
+                                            "Edit Note",
+                                            Vec2::new(76.0, 22.0),
+                                            pal,
+                                        )
+                                        .clicked()
+                                        {
+                                            state.editing_perf_session = Some((
+                                                s.id.clone(),
+                                                s.notes.clone().unwrap_or_default(),
+                                            ));
+                                        }
+                                        if crate::ui::components::danger_button(
+                                            ui,
+                                            "×",
+                                            Vec2::new(24.0, 22.0),
+                                            pal,
+                                        )
+                                        .clicked()
+                                        {
+                                            match state.db.delete_perf_session(&s.id) {
+                                                Ok(()) => {
+                                                    state.refresh_perf_sessions();
+                                                    state.notify(
+                                                        "Deleted saved performance session.",
+                                                        false,
+                                                    );
+                                                }
+                                                Err(e) => state.notify(
+                                                    format!("Session delete failed: {e}"),
+                                                    true,
+                                                ),
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                });
+        }
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {

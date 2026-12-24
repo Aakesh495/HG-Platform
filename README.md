@@ -56,6 +56,10 @@ cargo tree -p hg-launcher -e normal | Select-String -Pattern 'hg-core|hg-perform
 
 ## Documentation
 
+- Phase 0 Architecture Study: `docs/architecture/phase-0/`
+- Phase 1 / 1.1 Foundation & Hardening: `docs/architecture/PHASE_1_ARCHITECTURE.md`, `docs/architecture/phase-1-1/`
 - Phase 2 Architecture & Audit: `docs/architecture/phase-2/`
 - Phase 3 Product Roadmap & Reports: `docs/architecture/phase-3/`
+- Phase 4 Product Architecture, Packaging & Audit: `docs/architecture/phase-4/`
+- Phase 5 Reports & Audits: `docs/architecture/phase-5/`, `docs/architecture/audits/PHASE_0_TO_5_FULL_AUDIT.md`
 - Legacy prototype (archived, read-only): `legacy-electron/`

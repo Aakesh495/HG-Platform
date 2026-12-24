@@ -104,11 +104,31 @@ pub struct DownloadHistoryItem {
 
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
-    DeleteInstallation { id: String, name: String },
-    DeleteAccount { id: String, username: String },
-    DeleteSkin { id: String, name: String },
-    DeleteServer { id: String, name: String },
-    UninstallContent { path: String, name: String },
+    DeleteInstallation {
+        id: String,
+        name: String,
+    },
+    DeleteAccount {
+        id: String,
+        username: String,
+    },
+    DeleteSkin {
+        id: String,
+        name: String,
+    },
+    DeleteServer {
+        id: String,
+        name: String,
+    },
+    UninstallContent {
+        path: String,
+        name: String,
+    },
+    DeleteBackup {
+        id: String,
+        name: String,
+        backup_path: String,
+    },
 }
 
 pub enum AppEvent {
@@ -203,6 +223,37 @@ pub enum AppEvent {
     GamesScanDone {
         added: usize,
         error: Option<String>,
+    },
+    SteamScanDone {
+        found: Vec<hg_platform_core::GameEntryDto>,
+        error: Option<String>,
+    },
+    ModDepsScanDone {
+        inst_id: String,
+        result: crate::mod_manager::LocalDependencyScanResult,
+    },
+    ModProfilePreviewDone {
+        inst_id: String,
+        profile: crate::mod_manager::ModProfile,
+        entries: Vec<crate::mod_manager::ModProfileEntry>,
+        preview: crate::mod_manager::LocalDependencyScanResult,
+    },
+    ModProfileSwitchDone {
+        inst_id: String,
+        profile_name: String,
+        changed: usize,
+        backup_entry: Option<crate::database::models::BackupEntry>,
+        error: Option<String>,
+    },
+    ModUpdatesChecked {
+        inst_id: String,
+        result: Option<crate::mod_manager::ModUpdateCheckResult>,
+        error: Option<String>,
+    },
+    CpuFreqMeasured(Option<u64>),
+    UpdateCheckFinished {
+        checked_at_ms: Option<i64>,
+        state: hg_platform_core::UpdateCheckState,
     },
 }
 
@@ -427,10 +478,43 @@ pub struct AppState {
     pub native_diagnostics_error: Option<String>,
     pub native_diagnostics_loading: bool,
 
-    // Unified Windows Game Library (Phase 4.2)
+    // Unified Windows Game Library (Phase 4.2) & Phase 5 caches/UI state
     pub games: Vec<hg_platform_core::GameEntryDto>,
     pub games_scanning: bool,
     pub games_error: Option<String>,
+    pub steam_discovered_games: Vec<hg_platform_core::GameEntryDto>,
+    pub steam_scanning: bool,
+    pub steam_scan_error: Option<String>,
+    pub game_profiles_cache: HashMap<String, Vec<hg_platform_core::GameProfileDto>>,
+    pub editing_game_profile: Option<hg_platform_core::GameProfileDto>,
+
+    pub mod_profiles_cache: Vec<crate::mod_manager::ModProfile>,
+    pub new_mod_profile_name: String,
+    pub renaming_mod_profile: Option<(String, String)>,
+    pub backup_before_profile_switch: bool,
+    pub mod_profile_switching: bool,
+    pub pending_mod_profile_switch: Option<(
+        crate::mod_manager::ModProfile,
+        Vec<crate::mod_manager::ModProfileEntry>,
+        crate::mod_manager::LocalDependencyScanResult,
+    )>,
+    pub backup_entries_cache: Vec<crate::database::models::BackupEntry>,
+    pub mod_dep_scan: Option<crate::mod_manager::LocalDependencyScanResult>,
+    pub mod_dep_scanning: bool,
+    pub mod_update_result: Option<crate::mod_manager::ModUpdateCheckResult>,
+    pub mod_update_checking: bool,
+    pub mod_update_error: Option<String>,
+
+    pub perf_sessions_cache: Vec<hg_platform_core::PerfSessionDto>,
+    pub perf_session_notes_input: String,
+    pub editing_perf_session: Option<(String, String)>,
+    pub cpu_freq_mhz: Option<u64>,
+    pub cpu_freq_checked: bool,
+    pub cpu_freq_loading: bool,
+
+    pub update_feed_url: String,
+    pub update_checking: bool,
+    pub update_check_state: Option<hg_platform_core::UpdateCheckState>,
 }
 
 impl AppState {
@@ -571,6 +655,19 @@ impl AppState {
             Arc::new(hg_native_client::NativeRuntimeAdapter::new(native_override));
 
         let games = db.list_games().unwrap_or_default();
+        let game_profiles_cache = db.list_all_game_profiles().unwrap_or_default();
+        let mod_profiles_cache = if selected_inst_id.is_empty() {
+            Vec::new()
+        } else {
+            db.list_mod_profiles(&selected_inst_id).unwrap_or_default()
+        };
+        let backup_entries_cache = if selected_inst_id.is_empty() {
+            Vec::new()
+        } else {
+            db.list_backup_entries_for_target(&selected_inst_id)
+                .unwrap_or_default()
+        };
+        let perf_sessions_cache = db.list_perf_sessions(200).unwrap_or_default();
         let state = Self {
             data_dir,
             db,
@@ -723,6 +820,32 @@ impl AppState {
             games,
             games_scanning: false,
             games_error: None,
+            steam_discovered_games: Vec::new(),
+            steam_scanning: false,
+            steam_scan_error: None,
+            game_profiles_cache,
+            editing_game_profile: None,
+            mod_profiles_cache,
+            new_mod_profile_name: String::new(),
+            renaming_mod_profile: None,
+            backup_before_profile_switch: true,
+            mod_profile_switching: false,
+            pending_mod_profile_switch: None,
+            backup_entries_cache,
+            mod_dep_scan: None,
+            mod_dep_scanning: false,
+            mod_update_result: None,
+            mod_update_checking: false,
+            mod_update_error: None,
+            perf_sessions_cache,
+            perf_session_notes_input: String::new(),
+            editing_perf_session: None,
+            cpu_freq_mhz: None,
+            cpu_freq_checked: false,
+            cpu_freq_loading: false,
+            update_feed_url: String::new(),
+            update_checking: false,
+            update_check_state: None,
         };
         state.spawn_background_startup();
         Ok(state)
@@ -917,13 +1040,50 @@ impl AppState {
         if let Ok(g) = self.db.list_games() {
             self.games = g;
         }
+        self.refresh_game_profiles();
+        self.refresh_mod_profiles();
+        self.refresh_backup_entries();
+        self.refresh_perf_sessions();
         if self.java_runtimes.is_empty() {
             self.rescan_java_async();
         }
         self.refresh_selected_installation_context_async();
     }
 
+    pub fn refresh_game_profiles(&mut self) {
+        if let Ok(map) = self.db.list_all_game_profiles() {
+            self.game_profiles_cache = map;
+        }
+    }
+
+    pub fn refresh_mod_profiles(&mut self) {
+        if self.selected_inst_id.is_empty() {
+            self.mod_profiles_cache.clear();
+        } else if let Ok(list) = self.db.list_mod_profiles(&self.selected_inst_id) {
+            self.mod_profiles_cache = list;
+        }
+    }
+
+    pub fn refresh_backup_entries(&mut self) {
+        if self.selected_inst_id.is_empty() {
+            self.backup_entries_cache.clear();
+        } else if let Ok(list) = self
+            .db
+            .list_backup_entries_for_target(&self.selected_inst_id)
+        {
+            self.backup_entries_cache = list;
+        }
+    }
+
+    pub fn refresh_perf_sessions(&mut self) {
+        if let Ok(list) = self.db.list_perf_sessions(200) {
+            self.perf_sessions_cache = list;
+        }
+    }
+
     pub fn refresh_selected_installation_context(&mut self) {
+        self.refresh_mod_profiles();
+        self.refresh_backup_entries();
         if let Some(inst) = self.selected_installation().cloned() {
             let game_dir = std::path::Path::new(&inst.game_dir);
             self.worlds = crate::minecraft::list_worlds(game_dir).unwrap_or_default();
@@ -1196,8 +1356,12 @@ impl AppState {
                     self.live_cpu_percent = cpu_percent;
                     self.live_ram_used_mb = ram_used_mb;
                     self.live_ram_total_mb = ram_total_mb;
-                    self.telemetry_history
-                        .push(cpu_percent, ram_used_mb, ram_total_mb);
+                    self.telemetry_history.push_at(
+                        cpu_percent,
+                        ram_used_mb,
+                        ram_total_mb,
+                        Some(unix_millis_now()),
+                    );
                     self.hardware.available_ram_mb = available_ram_mb;
                     self.heavy_processes = heavy_processes;
                     self.heavy_processes_loading = false;
@@ -1377,6 +1541,216 @@ impl AppState {
                             false,
                         );
                     }
+                }
+                AppEvent::SteamScanDone { found, error } => {
+                    self.steam_scanning = false;
+                    self.steam_scan_error = error.clone();
+                    if let Some(e) = error {
+                        self.steam_discovered_games.clear();
+                        self.notify(format!("Steam scan failed: {e}"), true);
+                    } else {
+                        let count = found.len();
+                        self.steam_discovered_games = found;
+                        self.notify(
+                            format!("Steam scan found {count} game(s). Review below to register."),
+                            false,
+                        );
+                    }
+                }
+                AppEvent::ModDepsScanDone { inst_id, result } => {
+                    if inst_id == self.selected_inst_id {
+                        self.mod_dep_scanning = false;
+                        let clean = result.report.is_clean() && result.unsupported_jars.is_empty();
+                        let summary = if clean {
+                            format!(
+                                "Validated {} mod(s): no dependency issues detected.",
+                                result.nodes.len()
+                            )
+                        } else {
+                            format!(
+                                "Dependency scan: {} missing, {} incompatible, {} duplicate(s), {} cycle(s), {} unsupported JAR(s).",
+                                result.report.missing_dependencies.len(),
+                                result.report.incompatible_versions.len(),
+                                result.report.duplicate_mod_ids.len(),
+                                result.report.dependency_cycles.len(),
+                                result.unsupported_jars.len(),
+                            )
+                        };
+                        self.mod_dep_scan = Some(result);
+                        self.notify(summary, !clean);
+                    }
+                }
+                AppEvent::ModProfilePreviewDone {
+                    inst_id,
+                    profile,
+                    entries,
+                    preview,
+                } => {
+                    if inst_id == self.selected_inst_id {
+                        self.mod_profile_switching = false;
+                        self.mod_dep_scan = Some(preview.clone());
+                        if preview.report.is_clean() {
+                            if let Some(inst) = self.selected_installation().cloned() {
+                                self.mod_profile_switching = true;
+                                let game_dir = PathBuf::from(&inst.game_dir);
+                                let mods_dir = game_dir.join("mods");
+                                let bdir = self
+                                    .backup_before_profile_switch
+                                    .then(|| self.data_dir.join("backups").join(&inst.id));
+                                let label = format!("pre-{}", profile.name);
+                                let prof_name = profile.name.clone();
+                                let inst_name = inst.name.clone();
+                                let tx = self.tx.clone();
+                                self.runtime.spawn(async move {
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let backup_ref =
+                                            bdir.as_deref().map(|p| (p, label.as_str()));
+                                        crate::mod_manager::apply_mod_profile_with_backup(
+                                            &game_dir, &mods_dir, backup_ref, &entries,
+                                        )
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok((changed, backup_path))) => {
+                                            let backup_entry = backup_path.map(|bp| {
+                                                let sz = std::fs::metadata(&bp)
+                                                    .map(|m| m.len())
+                                                    .unwrap_or(0);
+                                                crate::database::models::BackupEntry {
+                                                    id: Uuid::new_v4().to_string(),
+                                                    kind: "instance".to_owned(),
+                                                    target_id: inst_id.clone(),
+                                                    target_name: inst_name,
+                                                    backup_path: bp.to_string_lossy().into_owned(),
+                                                    size_bytes: sz,
+                                                    created_at: unix_millis_now(),
+                                                    notes: Some(format!(
+                                                        "pre-switch to {prof_name}"
+                                                    )),
+                                                }
+                                            });
+                                            let _ = tx.send(AppEvent::ModProfileSwitchDone {
+                                                inst_id,
+                                                profile_name: prof_name,
+                                                changed,
+                                                backup_entry,
+                                                error: None,
+                                            });
+                                        }
+                                        Ok(Err(e)) => {
+                                            let _ = tx.send(AppEvent::ModProfileSwitchDone {
+                                                inst_id,
+                                                profile_name: prof_name,
+                                                changed: 0,
+                                                backup_entry: None,
+                                                error: Some(e.to_string()),
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(AppEvent::ModProfileSwitchDone {
+                                                inst_id,
+                                                profile_name: prof_name,
+                                                changed: 0,
+                                                backup_entry: None,
+                                                error: Some(format!(
+                                                    "Profile switch panicked: {e}"
+                                                )),
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                        } else {
+                            self.notify(
+                                format!(
+                                    "Pre-switch check found dependency issues for '{}' — review before applying.",
+                                    profile.name
+                                ),
+                                true,
+                            );
+                            self.pending_mod_profile_switch = Some((profile, entries, preview));
+                        }
+                    }
+                }
+                AppEvent::ModProfileSwitchDone {
+                    inst_id,
+                    profile_name,
+                    changed,
+                    backup_entry,
+                    error,
+                } => {
+                    if inst_id == self.selected_inst_id {
+                        self.mod_profile_switching = false;
+                        self.pending_mod_profile_switch = None;
+                        if let Some(entry) = backup_entry {
+                            let _ = self.db.insert_backup_entry(&entry);
+                            self.refresh_backup_entries();
+                        }
+                        if let Some(e) = error {
+                            self.notify(format!("Profile switch aborted: {e}"), true);
+                        } else {
+                            self.refresh_selected_installation_context();
+                            self.notify(
+                                format!("Applied '{profile_name}' ({changed} file(s) toggled)."),
+                                false,
+                            );
+                        }
+                    }
+                }
+                AppEvent::ModUpdatesChecked {
+                    inst_id,
+                    result,
+                    error,
+                } => {
+                    if inst_id == self.selected_inst_id {
+                        self.mod_update_checking = false;
+                        self.mod_update_error = error.clone();
+                        if let Some(e) = error {
+                            self.notify(format!("Mod update check failed: {e}"), true);
+                        } else if let Some(res) = result {
+                            let msg = format!(
+                                "Update check complete: {} update(s) available, {} up to date, {} unmatched.",
+                                res.updates.len(),
+                                res.up_to_date_count,
+                                res.unmatched_files.len(),
+                            );
+                            self.mod_update_result = Some(res);
+                            self.notify(msg, false);
+                        }
+                    }
+                }
+                AppEvent::CpuFreqMeasured(freq) => {
+                    self.cpu_freq_loading = false;
+                    self.cpu_freq_checked = true;
+                    self.cpu_freq_mhz = freq;
+                }
+                AppEvent::UpdateCheckFinished {
+                    checked_at_ms,
+                    state,
+                } => {
+                    self.update_checking = false;
+                    if let Some(ms) = checked_at_ms {
+                        self.settings.last_update_check_at = Some(ms);
+                        let _ = self.save_current_settings();
+                    }
+                    let is_err = matches!(state, hg_platform_core::UpdateCheckState::Error { .. });
+                    let msg = match &state {
+                        hg_platform_core::UpdateCheckState::UpToDate { checked_version } => {
+                            format!("Up to date (v{checked_version}).")
+                        }
+                        hg_platform_core::UpdateCheckState::UpdateAvailable { version, .. } => {
+                            format!(
+                                "Verified update available: v{version} (review before installing)."
+                            )
+                        }
+                        hg_platform_core::UpdateCheckState::Error { reason } => {
+                            format!("Update check rejected (fail-closed): {reason}")
+                        }
+                        hg_platform_core::UpdateCheckState::Checking => "Checking...".to_owned(),
+                        hg_platform_core::UpdateCheckState::Idle => "Idle.".to_owned(),
+                    };
+                    self.update_check_state = Some(state);
+                    self.notify(msg, is_err);
                 }
             }
         }

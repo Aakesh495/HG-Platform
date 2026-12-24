@@ -510,6 +510,117 @@ pub fn extract_zip_to_staged_and_swap(
     Ok(extracted)
 }
 
+/// Verifies a ZIP archive's structure, entry safety (no symlinks, no path traversal),
+/// entry count, and uncompressed size without extracting any files to disk.
+pub fn verify_zip_integrity(
+    zip_path: &Path,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> Result<(usize, u64)> {
+    let file = File::open(zip_path).context("Failed to open archive for integrity check")?;
+    let mut archive = ZipArchive::new(file).context("Corrupt or invalid ZIP archive")?;
+    if archive.len() > max_entries {
+        return Err(anyhow!(
+            "Archive exceeds entry limit ({} > {max_entries})",
+            archive.len()
+        ));
+    }
+    let mut total_bytes: u64 = 0;
+    let mut sink = io::sink();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let entry_name = entry
+            .name()
+            .map(|n| n.into_owned())
+            .map_err(|e| anyhow!("Invalid archive entry name: {e}"))?;
+        if entry.is_symlink() {
+            return Err(anyhow!("Symlink entry rejected in archive: {entry_name}"));
+        }
+        if entry.enclosed_name().is_none() {
+            return Err(anyhow!("Path traversal rejected in archive: {entry_name}"));
+        }
+        if entry.is_dir() {
+            continue;
+        }
+        let remaining = max_total_bytes.saturating_sub(total_bytes);
+        let read = io::copy(
+            &mut (&mut entry).take(remaining.saturating_add(1)),
+            &mut sink,
+        )?;
+        if read > remaining {
+            return Err(anyhow!("Archive exceeds max uncompressed size limit"));
+        }
+        total_bytes = total_bytes.saturating_add(read);
+    }
+    Ok((archive.len(), total_bytes))
+}
+
+/// Deletes `backup_path` only if both `allowed_root` and `backup_path` canonicalize cleanly,
+/// `backup_path` is a regular file (not a symlink/dir), and its canonical path resides strictly
+/// inside `allowed_root`. Prevents `..` traversal or symlink escapes from tampered DB rows.
+pub fn remove_backup_file_if_confined(backup_path: &Path, allowed_root: &Path) -> Result<bool> {
+    if !backup_path.exists() {
+        return Ok(false);
+    }
+    let meta = fs::symlink_metadata(backup_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(anyhow!(
+            "Refusing to delete non-regular or symlink backup entry: {}",
+            backup_path.display()
+        ));
+    }
+    let root_canon = fs::canonicalize(allowed_root)
+        .map_err(|e| anyhow!("Backup root unavailable for confinement check: {e}"))?;
+    let file_canon = fs::canonicalize(backup_path)?;
+    if !file_canon.starts_with(&root_canon) {
+        return Err(anyhow!(
+            "Refusing to delete backup outside confined directory: {}",
+            backup_path.display()
+        ));
+    }
+    fs::remove_file(&file_canon)?;
+    Ok(true)
+}
+
+/// Returns `true` if `target_dir` has interrupted staging artifacts (`.hg-prev` or `.hg-stage`).
+pub fn has_interrupted_staging(target_dir: &Path) -> bool {
+    let Some(parent) = target_dir.parent() else {
+        return false;
+    };
+    let Some(name) = target_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    parent.join(format!(".{name}.hg-prev")).exists()
+        || parent.join(format!(".{name}.hg-stage")).exists()
+}
+
+/// Recovers from an interrupted [`extract_zip_to_staged_and_swap`] operation.
+///
+/// - If `target_dir` is missing and `.hg-prev` exists, restores `.hg-prev` back to `target_dir`.
+/// - Removes orphaned `.hg-stage` directories safely.
+/// - Returns `Ok(true)` if recovery or cleanup took place.
+pub fn recover_interrupted_staging(target_dir: &Path) -> Result<bool> {
+    let Some(parent) = target_dir.parent() else {
+        return Ok(false);
+    };
+    let Some(name) = target_dir.file_name().and_then(|n| n.to_str()) else {
+        return Ok(false);
+    };
+    let stage_dir = parent.join(format!(".{name}.hg-stage"));
+    let prev_dir = parent.join(format!(".{name}.hg-prev"));
+    let mut acted = false;
+
+    if stage_dir.exists() {
+        fs::remove_dir_all(&stage_dir)?;
+        acted = true;
+    }
+    if !target_dir.exists() && prev_dir.exists() {
+        fs::rename(&prev_dir, target_dir)?;
+        acted = true;
+    }
+    Ok(acted)
+}
+
 pub fn is_trusted_modrinth_url(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url) else {
         return false;
@@ -674,5 +785,67 @@ mod tests {
         );
         assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"safe");
         assert!(!dir.path().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn verify_zip_integrity_and_recover_interrupted_staging() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ok_zip = dir.path().join("ok.zip");
+        {
+            let f = File::create(&ok_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("a.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"hello").unwrap();
+            zw.finish().unwrap();
+        }
+        let (count, bytes) = verify_zip_integrity(&ok_zip, 10, 1024).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(bytes, 5);
+        assert!(verify_zip_integrity(&ok_zip, 10, 4).is_err());
+
+        // Simulate crash leaving `.world.hg-prev` while `world` is missing, plus stale `.hg-stage`.
+        let target = dir.path().join("world");
+        let prev = dir.path().join(".world.hg-prev");
+        let stage = dir.path().join(".world.hg-stage");
+        fs::create_dir_all(&prev).unwrap();
+        fs::write(prev.join("level.dat"), b"intact").unwrap();
+        fs::create_dir_all(&stage).unwrap();
+
+        assert!(has_interrupted_staging(&target));
+        assert!(recover_interrupted_staging(&target).unwrap());
+        assert!(!has_interrupted_staging(&target));
+        assert!(!stage.exists());
+        assert!(target.is_dir());
+        assert_eq!(fs::read(target.join("level.dat")).unwrap(), b"intact");
+
+        // When target ALREADY exists alongside `.hg-prev`, recovery must NOT overwrite target.
+        fs::write(target.join("level.dat"), b"current-world").unwrap();
+        fs::create_dir_all(&prev).unwrap();
+        fs::write(prev.join("level.dat"), b"old-world").unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        assert!(recover_interrupted_staging(&target).unwrap());
+        assert!(!stage.exists());
+        assert_eq!(
+            fs::read(target.join("level.dat")).unwrap(),
+            b"current-world"
+        );
+        assert!(prev.exists());
+
+        // Confinement check for backup deletion (rejects `..` escape outside allowed root).
+        let backups_root = dir.path().join("backups");
+        fs::create_dir_all(&backups_root).unwrap();
+        let inside = backups_root.join("snap.zip");
+        let outside = dir.path().join("keep-outside.zip");
+        fs::write(&inside, b"ok").unwrap();
+        fs::write(&outside, b"important").unwrap();
+        let traversal = backups_root.join("..").join("keep-outside.zip");
+        assert!(remove_backup_file_if_confined(&traversal, &backups_root).is_err());
+        assert!(outside.exists());
+        assert!(remove_backup_file_if_confined(&inside, &backups_root).unwrap());
+        assert!(!inside.exists());
     }
 }

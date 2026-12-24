@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 3;
-pub const CURRENT_DB_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_DB_SCHEMA_VERSION: u32 = 6;
 
 /// Creates a WAL-consistent verified backup of `db_path` using SQLite's online backup API.
 pub fn backup_existing_database(db_path: &Path) -> Result<Option<PathBuf>> {
@@ -285,6 +285,33 @@ pub fn apply_schema_migrations(conn: &Connection) -> Result<()> {
           PRIMARY KEY (profile_id, file_name),
           FOREIGN KEY(profile_id) REFERENCES mod_profiles(id) ON DELETE CASCADE
         );
+
+        CREATE TABLE IF NOT EXISTS game_profiles (
+          id TEXT PRIMARY KEY,
+          game_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          launch_args TEXT NOT NULL DEFAULT '',
+          working_dir TEXT,
+          notes TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          FOREIGN KEY(game_id) REFERENCES games(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS perf_sessions (
+          id TEXT PRIMARY KEY,
+          target_kind TEXT NOT NULL,
+          target_id TEXT NOT NULL,
+          target_name TEXT NOT NULL,
+          started_at INTEGER NOT NULL,
+          ended_at INTEGER NOT NULL,
+          sample_count INTEGER NOT NULL,
+          avg_cpu_percent REAL NOT NULL,
+          peak_cpu_percent REAL NOT NULL,
+          avg_ram_used_mb INTEGER NOT NULL,
+          peak_ram_used_mb INTEGER NOT NULL,
+          notes TEXT
+        );
         "#,
         )?;
 
@@ -559,5 +586,107 @@ mod tests {
         let bad_db = dir.path().join("corrupt.db");
         fs::write(&bad_db, b"this is definitely not a valid sqlite database").expect("write");
         assert!(backup_existing_database(&bad_db).is_err());
+    }
+
+    #[test]
+    fn migrates_v5_database_to_v6_preserving_existing_rows() {
+        let conn = Connection::open_in_memory().expect("open memory db");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("fk on");
+        // Seed minimal pre-v6 schema + existing v5 data.
+        conn.execute_batch(
+            r#"
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE installations (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              base_version TEXT NOT NULL,
+              loader_type TEXT NOT NULL,
+              loader_version TEXT,
+              game_dir TEXT NOT NULL,
+              ram_mb INTEGER NOT NULL,
+              java_path TEXT,
+              jvm_args TEXT NOT NULL,
+              resolution_w INTEGER NOT NULL,
+              resolution_h INTEGER NOT NULL,
+              fullscreen INTEGER NOT NULL DEFAULT 0,
+              icon_color TEXT NOT NULL DEFAULT '#10b981',
+              status TEXT NOT NULL DEFAULT 'ready',
+              last_played_at INTEGER,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE benchmarks (id TEXT PRIMARY KEY);
+            CREATE TABLE skins (id TEXT PRIMARY KEY);
+            CREATE TABLE games (
+              id TEXT PRIMARY KEY,
+              title TEXT NOT NULL,
+              source TEXT NOT NULL,
+              install_dir TEXT NOT NULL,
+              exe_path TEXT NOT NULL UNIQUE,
+              launch_args TEXT NOT NULL DEFAULT '',
+              working_dir TEXT,
+              icon_path TEXT,
+              last_played_at INTEGER,
+              playtime_secs INTEGER NOT NULL DEFAULT 0,
+              status TEXT NOT NULL DEFAULT 'ready',
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            INSERT INTO games (id, title, source, install_dir, exe_path, created_at, updated_at)
+              VALUES ('g-1', 'Existing Game', 'custom', 'C:/g', 'C:/g/game.exe', 10, 10);
+            PRAGMA user_version = 5;
+            "#,
+        )
+        .expect("seed v5");
+
+        apply_schema_migrations(&conn).expect("upgrade v5 -> v6");
+        let ver: u32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("read user_version");
+        assert_eq!(ver, CURRENT_DB_SCHEMA_VERSION);
+        assert_eq!(ver, 6);
+
+        let title: String = conn
+            .query_row("SELECT title FROM games WHERE id = 'g-1'", [], |r| r.get(0))
+            .expect("preserved game row");
+        assert_eq!(title, "Existing Game");
+
+        // Verify game_profiles FK cascade and perf_sessions table.
+        conn.execute(
+            "INSERT INTO game_profiles (id, game_id, name, created_at, updated_at)
+             VALUES ('gp-1', 'g-1', 'Default', 10, 10)",
+            [],
+        )
+        .expect("insert game_profile");
+        conn.execute(
+            "INSERT INTO perf_sessions (
+                id, target_kind, target_id, target_name, started_at, ended_at,
+                sample_count, avg_cpu_percent, peak_cpu_percent,
+                avg_ram_used_mb, peak_ram_used_mb
+             ) VALUES ('ps-1', 'system', 'host', 'CPU', 1, 2, 5, 12.5, 25.0, 4096, 4608)",
+            [],
+        )
+        .expect("insert perf_session");
+
+        conn.execute("DELETE FROM games WHERE id = 'g-1'", [])
+            .expect("delete game");
+        let remaining_profiles: i64 = conn
+            .query_row("SELECT COUNT(*) FROM game_profiles", [], |r| r.get(0))
+            .expect("count profiles");
+        assert_eq!(remaining_profiles, 0);
+    }
+
+    #[test]
+    fn settings_last_update_check_at_persists_across_migration() {
+        let defaults = LauncherSettings::default_with_data_dir("C:/data", 16384);
+        let raw = serde_json::json!({
+            "schemaVersion": CURRENT_SETTINGS_SCHEMA_VERSION,
+            "autoCheckUpdates": true,
+            "lastUpdateCheckAt": 1_765_000_123_000_i64,
+        });
+        let (migrated, changed) = migrate_settings_json(&raw, &defaults);
+        assert!(!changed);
+        assert_eq!(migrated.last_update_check_at, Some(1_765_000_123_000));
     }
 }

@@ -55,6 +55,7 @@ pub struct TelemetryPoint {
     pub cpu_percent: f32,
     pub ram_percent: f32,
     pub ram_used_mb: u64,
+    pub timestamp_ms: Option<i64>,
 }
 
 /// Fixed-capacity ring buffer storing recent live CPU and RAM samples without unbounded growth.
@@ -80,6 +81,16 @@ impl TelemetryHistory {
     }
 
     pub fn push(&mut self, cpu_percent: f32, ram_used_mb: u64, ram_total_mb: u64) {
+        self.push_at(cpu_percent, ram_used_mb, ram_total_mb, None);
+    }
+
+    pub fn push_at(
+        &mut self,
+        cpu_percent: f32,
+        ram_used_mb: u64,
+        ram_total_mb: u64,
+        timestamp_ms: Option<i64>,
+    ) {
         if self.samples.len() >= self.capacity {
             self.samples.pop_front();
         }
@@ -92,7 +103,15 @@ impl TelemetryHistory {
             cpu_percent: cpu_percent.clamp(0.0, 100.0),
             ram_percent,
             ram_used_mb,
+            timestamp_ms,
         });
+    }
+
+    /// Returns `(oldest_timestamp_ms, newest_timestamp_ms)` from samples that carry timestamps.
+    pub fn window_bounds_ms(&self) -> (Option<i64>, Option<i64>) {
+        let first = self.samples.iter().find_map(|s| s.timestamp_ms);
+        let last = self.samples.iter().rev().find_map(|s| s.timestamp_ms);
+        (first, last)
     }
 
     pub fn samples(&self) -> &VecDeque<TelemetryPoint> {
@@ -114,6 +133,66 @@ impl TelemetryHistory {
     pub fn clear(&mut self) {
         self.samples.clear();
     }
+
+    /// Computes aggregate CPU and RAM statistics across stored samples.
+    pub fn summarize(&self) -> TelemetrySummary {
+        if self.samples.is_empty() {
+            return TelemetrySummary::default();
+        }
+        let mut sum_cpu = 0.0f64;
+        let mut peak_cpu = 0.0f32;
+        let mut sum_ram = 0u64;
+        let mut peak_ram = 0u64;
+        for s in &self.samples {
+            sum_cpu += s.cpu_percent as f64;
+            if s.cpu_percent > peak_cpu {
+                peak_cpu = s.cpu_percent;
+            }
+            sum_ram = sum_ram.saturating_add(s.ram_used_mb);
+            if s.ram_used_mb > peak_ram {
+                peak_ram = s.ram_used_mb;
+            }
+        }
+        let n = self.samples.len() as u64;
+        TelemetrySummary {
+            sample_count: n as usize,
+            avg_cpu_percent: (sum_cpu / n as f64) as f32,
+            peak_cpu_percent: peak_cpu,
+            avg_ram_used_mb: sum_ram / n,
+            peak_ram_used_mb: peak_ram,
+        }
+    }
+}
+
+/// Summary statistics over a bounded [`TelemetryHistory`] window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySummary {
+    pub sample_count: usize,
+    pub avg_cpu_percent: f32,
+    pub peak_cpu_percent: f32,
+    pub avg_ram_used_mb: u64,
+    pub peak_ram_used_mb: u64,
+}
+
+/// Queries the current average CPU clock frequency (MHz) via `sysinfo`.
+/// Returns `None` if the platform/driver reports `0` (unsupported).
+pub fn detect_cpu_frequency_mhz() -> Option<u64> {
+    let sys = System::new_with_specifics(RefreshKind::new().with_cpu(CpuRefreshKind::everything()));
+    let cpus = sys.cpus();
+    if cpus.is_empty() {
+        return None;
+    }
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    for cpu in cpus {
+        let f = cpu.frequency();
+        if f > 0 {
+            sum = sum.saturating_add(f);
+            count += 1;
+        }
+    }
+    (count > 0).then(|| sum / count)
 }
 
 const PROCESS_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -505,5 +584,16 @@ mod tests {
 
         hist.push(10.0, 500, 0); // zero total must not divide by zero / NaN
         assert_eq!(hist.samples().back().unwrap().ram_percent, 0.0);
+
+        let summary = hist.summarize();
+        assert_eq!(summary.sample_count, 4);
+        assert_eq!(summary.peak_cpu_percent, 100.0);
+        assert_eq!(summary.peak_ram_used_mb, 6144);
+
+        let mut timed = TelemetryHistory::new(4);
+        for i in 1..=5 {
+            timed.push_at(10.0, 1024, 4096, Some(i * 1000));
+        }
+        assert_eq!(timed.window_bounds_ms(), (Some(2000), Some(5000)));
     }
 }

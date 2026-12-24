@@ -936,6 +936,19 @@ impl LauncherDatabase {
         Ok(())
     }
 
+    pub fn rename_mod_profile(&self, profile_id: &str, new_name: &str) -> Result<()> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow::anyhow!("Profile name cannot be empty"));
+        }
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE mod_profiles SET name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![trimmed, unix_millis_now(), profile_id],
+        )?;
+        Ok(())
+    }
+
     pub fn insert_backup_entry(&self, entry: &BackupEntry) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute(
@@ -980,6 +993,202 @@ impl LauncherDatabase {
     pub fn delete_backup_entry(&self, id: &str) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute("DELETE FROM backups WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // --- Game Profiles & Performance Sessions (Phase 5 / SQLite v6) ---
+    pub fn relink_game_exe(&self, id: &str, new_exe_path: &str, install_dir: &str) -> Result<()> {
+        let now = unix_millis_now();
+        let conn = self.lock_conn();
+        let conflict: Option<String> = conn
+            .query_row(
+                "SELECT title FROM games WHERE exe_path = ?1 AND id != ?2 LIMIT 1",
+                params![new_exe_path, id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(other_title) = conflict {
+            return Err(anyhow::anyhow!(
+                "Another library entry ('{other_title}') is already registered for '{new_exe_path}'."
+            ));
+        }
+        conn.execute(
+            "UPDATE games SET exe_path = ?1, install_dir = ?2, status = 'ready', updated_at = ?3 WHERE id = ?4",
+            params![new_exe_path, install_dir, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_all_game_profiles(
+        &self,
+    ) -> Result<std::collections::HashMap<String, Vec<hg_platform_core::GameProfileDto>>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, game_id, name, launch_args, working_dir, notes, created_at, updated_at
+             FROM game_profiles ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(hg_platform_core::GameProfileDto {
+                id: r.get(0)?,
+                game_id: r.get(1)?,
+                name: r.get(2)?,
+                launch_args: r.get(3)?,
+                working_dir: r.get(4)?,
+                notes: r.get(5)?,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })?;
+        let mut map: std::collections::HashMap<String, Vec<hg_platform_core::GameProfileDto>> =
+            std::collections::HashMap::new();
+        for p in rows.filter_map(Result::ok) {
+            map.entry(p.game_id.clone()).or_default().push(p);
+        }
+        Ok(map)
+    }
+
+    pub fn list_game_profiles(
+        &self,
+        game_id: &str,
+    ) -> Result<Vec<hg_platform_core::GameProfileDto>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, game_id, name, launch_args, working_dir, notes, created_at, updated_at
+             FROM game_profiles WHERE game_id = ?1 ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![game_id], |r| {
+            Ok(hg_platform_core::GameProfileDto {
+                id: r.get(0)?,
+                game_id: r.get(1)?,
+                name: r.get(2)?,
+                launch_args: r.get(3)?,
+                working_dir: r.get(4)?,
+                notes: r.get(5)?,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn upsert_game_profile(&self, profile: &hg_platform_core::GameProfileDto) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO game_profiles (
+                id, game_id, name, launch_args, working_dir, notes, created_at, updated_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                launch_args = excluded.launch_args,
+                working_dir = excluded.working_dir,
+                notes = excluded.notes,
+                updated_at = excluded.updated_at",
+            params![
+                profile.id,
+                profile.game_id,
+                profile.name,
+                profile.launch_args,
+                profile.working_dir,
+                profile.notes,
+                profile.created_at,
+                profile.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_game_profile(&self, profile_id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM game_profiles WHERE id = ?1",
+            params![profile_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_game_profile(
+        &self,
+        game_id: &str,
+        launch_args: &str,
+        working_dir: Option<&str>,
+    ) -> Result<()> {
+        let now = unix_millis_now();
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE games SET launch_args = ?1, working_dir = ?2, updated_at = ?3 WHERE id = ?4",
+            params![launch_args, working_dir, now, game_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_perf_session(&self, s: &hg_platform_core::PerfSessionDto) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO perf_sessions (
+                id, target_kind, target_id, target_name, started_at, ended_at,
+                sample_count, avg_cpu_percent, peak_cpu_percent,
+                avg_ram_used_mb, peak_ram_used_mb, notes
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                s.id,
+                s.target_kind,
+                s.target_id,
+                s.target_name,
+                s.started_at,
+                s.ended_at,
+                s.sample_count as i64,
+                s.avg_cpu_percent,
+                s.peak_cpu_percent,
+                s.avg_ram_used_mb as i64,
+                s.peak_ram_used_mb as i64,
+                s.notes,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_perf_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<hg_platform_core::PerfSessionDto>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, target_kind, target_id, target_name, started_at, ended_at,
+                    sample_count, avg_cpu_percent, peak_cpu_percent,
+                    avg_ram_used_mb, peak_ram_used_mb, notes
+             FROM perf_sessions ORDER BY ended_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.clamp(1, 500) as i64], |r| {
+            Ok(hg_platform_core::PerfSessionDto {
+                id: r.get(0)?,
+                target_kind: r.get(1)?,
+                target_id: r.get(2)?,
+                target_name: r.get(3)?,
+                started_at: r.get(4)?,
+                ended_at: r.get(5)?,
+                sample_count: r.get::<_, i64>(6)?.max(0) as usize,
+                avg_cpu_percent: r.get(7)?,
+                peak_cpu_percent: r.get(8)?,
+                avg_ram_used_mb: r.get::<_, i64>(9)?.max(0) as u64,
+                peak_ram_used_mb: r.get::<_, i64>(10)?.max(0) as u64,
+                notes: r.get(11)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn delete_perf_session(&self, id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM perf_sessions WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn update_perf_session_notes(&self, id: &str, notes: Option<&str>) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE perf_sessions SET notes = ?1 WHERE id = ?2",
+            params![notes, id],
+        )?;
         Ok(())
     }
 }

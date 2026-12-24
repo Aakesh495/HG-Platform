@@ -93,7 +93,7 @@ fn render_cat_general(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
         );
         ui.checkbox(
             &mut state.settings.auto_check_updates,
-            "Automatically check for launcher updates",
+            "Automatically check for launcher updates (when HTTPS feed & keys are configured)",
         );
         ui.checkbox(
             &mut state.settings.launch_on_startup,
@@ -121,6 +121,141 @@ fn render_cat_general(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                 let _ = open::that(&state.data_dir);
             }
         });
+    });
+
+    ui.add_space(8.0);
+    card_frame(pal).show(ui, |ui| {
+        ui.label(
+            RichText::new("Signed Launcher Updates (Fail-Closed)")
+                .size(16.0)
+                .strong()
+                .color(pal.text),
+        );
+        ui.add_space(6.0);
+        let last_checked = state
+            .settings
+            .last_update_check_at
+            .map(hg_logging::format_unix_millis_utc)
+            .unwrap_or_else(|| "Never".to_owned());
+        ui.label(
+            RichText::new(format!("Last checked: {last_checked}"))
+                .small()
+                .color(pal.muted),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Manifest URL (HTTPS):").small().color(pal.muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.update_feed_url)
+                    .hint_text("https://... (empty until official feed is provisioned)")
+                    .desired_width(320.0),
+            );
+            let btn_lbl = if state.update_checking {
+                "Checking..."
+            } else {
+                "Check for Updates"
+            };
+            if primary_button(ui, btn_lbl, Vec2::new(146.0, 28.0), pal).clicked()
+                && !state.update_checking
+            {
+                let url = state.update_feed_url.trim().to_owned();
+                if url.is_empty() {
+                    let _ = state.tx.send(AppEvent::UpdateCheckFinished {
+                        checked_at_ms: None,
+                        state: hg_platform_core::UpdateCheckState::Error {
+                            reason: "No HTTPS manifest URL configured; production signing keys are not embedded in this build.".to_owned(),
+                        },
+                    });
+                } else {
+                    state.update_checking = true;
+                    state.update_check_state = Some(hg_platform_core::UpdateCheckState::Checking);
+                    let client = state.http.clone();
+                    let tx = state.tx.clone();
+                    state.runtime.spawn(async move {
+                        let now_ms = hg_logging::unix_millis_now();
+                        let now_secs = (now_ms / 1000).max(0) as u64;
+                        let ring = hg_security::TrustedKeyRing::new();
+                        let policy = hg_security::VerificationPolicy::at(now_secs);
+                        let outcome = hg_network::fetch_and_verify_release_manifest(
+                            &client, &url, &ring, &policy,
+                        )
+                        .await;
+                        let next_state = match outcome {
+                            Ok(manifest) => {
+                                let current = env!("CARGO_PKG_VERSION");
+                                if manifest.version == current {
+                                    hg_platform_core::UpdateCheckState::UpToDate {
+                                        checked_version: manifest.version,
+                                    }
+                                } else {
+                                    hg_platform_core::UpdateCheckState::UpdateAvailable {
+                                        version: manifest.version,
+                                        channel: manifest.channel,
+                                        release_notes_url: manifest.release_notes_url,
+                                    }
+                                }
+                            }
+                            Err(e) => hg_platform_core::UpdateCheckState::Error {
+                                reason: e.to_string(),
+                            },
+                        };
+                        let _ = tx.send(AppEvent::UpdateCheckFinished {
+                            checked_at_ms: Some(now_ms),
+                            state: next_state,
+                        });
+                    });
+                }
+            }
+        });
+        if let Some(st) = &state.update_check_state {
+            ui.add_space(4.0);
+            match st {
+                hg_platform_core::UpdateCheckState::Idle => {}
+                hg_platform_core::UpdateCheckState::Checking => {
+                    ui.label(
+                        RichText::new("Fetching and verifying signed release manifest...")
+                            .small()
+                            .color(pal.muted),
+                    );
+                }
+                hg_platform_core::UpdateCheckState::UpToDate { checked_version } => {
+                    status_pill(ui, "UP TO DATE", pal.success, pal);
+                    ui.label(
+                        RichText::new(format!("Verified manifest v{checked_version} matches current build."))
+                            .small()
+                            .color(pal.text),
+                    );
+                }
+                hg_platform_core::UpdateCheckState::UpdateAvailable {
+                    version,
+                    channel,
+                    release_notes_url,
+                } => {
+                    status_pill(ui, "UPDATE AVAILABLE", pal.info, pal);
+                    ui.label(
+                        RichText::new(format!(
+                            "Verified v{version} ({channel}) — review before installing (never auto-executes)."
+                        ))
+                        .small()
+                        .color(pal.text),
+                    );
+                    if let Some(notes_url) = release_notes_url {
+                        if notes_url.starts_with("https://")
+                            && secondary_button(ui, "Release Notes", Vec2::new(112.0, 24.0), pal)
+                                .clicked()
+                        {
+                            let _ = open::that(notes_url);
+                        }
+                    }
+                }
+                hg_platform_core::UpdateCheckState::Error { reason } => {
+                    ui.horizontal_wrapped(|ui| {
+                        status_pill(ui, "FAIL-CLOSED", pal.warning, pal);
+                        ui.label(RichText::new(reason).small().color(pal.muted));
+                    });
+                }
+            }
+        }
     });
 }
 
@@ -463,7 +598,7 @@ fn render_cat_advanced(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
     });
 }
 
-fn render_cat_about(ui: &mut Ui, _state: &mut AppState, pal: &HgPalette) {
+fn render_cat_about(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
     card_frame(pal).show(ui, |ui| {
         ui.horizontal(|ui| {
             let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(76.0), egui::Sense::hover());
@@ -485,12 +620,19 @@ fn render_cat_about(ui: &mut Ui, _state: &mut AppState, pal: &HgPalette) {
                         .color(pal.muted),
                 );
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     status_pill(ui, "ED25519 + SHA-256", pal.success, pal);
+                    let last = state
+                        .settings
+                        .last_update_check_at
+                        .map(hg_logging::format_unix_millis_utc)
+                        .unwrap_or_else(|| "Never".to_owned());
                     ui.label(
-                        RichText::new("Updates: fail-closed verifier ready; live update feed awaits production signing key provisioning (no auto-execution).")
-                            .small()
-                            .color(pal.muted),
+                        RichText::new(format!(
+                            "Updates: fail-closed verifier connected in General Settings (last check: {last}; no auto-execution; production keys deferred)."
+                        ))
+                        .small()
+                        .color(pal.muted),
                     );
                 });
             });

@@ -258,6 +258,53 @@ pub fn restore_world_zip(zip_path: &Path, target_world_dir: &Path) -> Result<usi
     )
 }
 
+/// Integrity check summary for a Minecraft instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceIntegrityReport {
+    pub healthy: bool,
+    pub issues: Vec<String>,
+}
+
+/// Validates that a Minecraft instance directory exists, has no dangling staging recovery,
+/// and has a compatible Java major version available.
+pub fn verify_instance_integrity(
+    game_dir: &Path,
+    required_java_major: u32,
+    detected_java_majors: &[u32],
+) -> InstanceIntegrityReport {
+    let mut issues = Vec::new();
+    if !game_dir.is_dir() {
+        issues.push(format!(
+            "Instance directory missing: {}",
+            game_dir.display()
+        ));
+    }
+    if let (Some(parent), Some(name)) = (
+        game_dir.parent(),
+        game_dir.file_name().and_then(|n| n.to_str()),
+    ) {
+        if parent.join(format!(".{name}.hg-prev")).exists() {
+            issues.push(
+                "Interrupted restore backup (.hg-prev) detected — run recovery before launching."
+                    .to_owned(),
+            );
+        }
+    }
+    if !detected_java_majors
+        .iter()
+        .any(|m| *m >= required_java_major)
+    {
+        issues.push(format!(
+            "No compatible Java runtime found (requires Java {required_java_major}+)"
+        ));
+    }
+    InstanceIntegrityReport {
+        healthy: issues.is_empty(),
+        issues,
+    }
+}
+
 // --- Multiplayer TCP Server List Ping (SLP) ---
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -500,5 +547,24 @@ mod tests {
         assert!(restore_world_zip(&slip_zip, &world_dir).is_err());
         assert_eq!(fs::read(world_dir.join("level.dat")).unwrap(), b"KEEP");
         assert!(!dir.path().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn verify_instance_integrity_flags_missing_java_and_interrupted_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let inst = dir.path().join("mc-inst");
+        fs::create_dir_all(&inst).unwrap();
+
+        let ok = verify_instance_integrity(&inst, 21, &[17, 21]);
+        assert!(ok.healthy);
+
+        let no_java = verify_instance_integrity(&inst, 21, &[17]);
+        assert!(!no_java.healthy);
+        assert_eq!(no_java.issues.len(), 1);
+
+        fs::create_dir_all(dir.path().join(".mc-inst.hg-prev")).unwrap();
+        let interrupted = verify_instance_integrity(&inst, 21, &[21]);
+        assert!(!interrupted.healthy);
+        assert!(interrupted.issues[0].contains(".hg-prev"));
     }
 }

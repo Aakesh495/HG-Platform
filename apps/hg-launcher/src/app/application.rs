@@ -703,6 +703,11 @@ impl eframe::App for HgLauncherApp {
                             });
                         if let Some(id) = changed_id {
                             self.state.selected_inst_id = id;
+                            self.state.mod_dep_scan = None;
+                            self.state.mod_update_result = None;
+                            self.state.mod_update_error = None;
+                            self.state.refresh_mod_profiles();
+                            self.state.refresh_backup_entries();
                             self.state.refresh_selected_installation_context_async();
                         }
                     });
@@ -925,6 +930,10 @@ impl eframe::App for HgLauncherApp {
                             "Uninstall Content?",
                             format!("Delete '{name}' from this installation?"),
                         ),
+                        ConfirmAction::DeleteBackup { name, .. } => (
+                            "Delete Backup Snapshot?",
+                            format!("Delete backup '{name}' from the backup index and disk? This cannot be undone."),
+                        ),
                     };
                     ui.label(RichText::new(title).size(16.0).strong().color(pal.text));
                     ui.add_space(6.0);
@@ -960,6 +969,33 @@ impl eframe::App for HgLauncherApp {
                                     ConfirmAction::UninstallContent { path, name } => {
                                         let _ = uninstall_mod_file(Path::new(path));
                                         self.state.notify(format!("Uninstalled '{name}'"), false);
+                                    }
+                                    ConfirmAction::DeleteBackup {
+                                        id,
+                                        name,
+                                        backup_path,
+                                    } => {
+                                        let p = Path::new(backup_path);
+                                        let allowed_root = self.state.data_dir.join("backups");
+                                        if let Err(e) = crate::security::remove_backup_file_if_confined(
+                                            p,
+                                            &allowed_root,
+                                        ) {
+                                            self.state.notify(
+                                                format!("Blocked unsafe backup file deletion: {e}"),
+                                                true,
+                                            );
+                                        } else if let Err(e) = self.state.db.delete_backup_entry(id)
+                                        {
+                                            self.state.notify(
+                                                format!("Failed to delete backup record: {e}"),
+                                                true,
+                                            );
+                                        } else {
+                                            self.state.refresh_backup_entries();
+                                            self.state
+                                                .notify(format!("Deleted backup '{name}'"), false);
+                                        }
                                     }
                                 }
                                 self.state.confirm_action = None;

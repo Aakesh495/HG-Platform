@@ -1,6 +1,8 @@
 use crate::app::{AppEvent, AppState};
 use crate::minecraft::{backup_world_zip, restore_world_zip};
-use crate::ui::components::{empty_state_card, primary_button, secondary_button, status_pill};
+use crate::ui::components::{
+    danger_button, empty_state_card, primary_button, secondary_button, status_pill,
+};
 use crate::ui::theme::{card_frame, HgPalette};
 use egui::{RichText, Ui, Vec2};
 use std::path::Path;
@@ -20,6 +22,81 @@ pub fn render_worlds(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
         });
     });
     ui.add_space(8.0);
+
+    // Detect orphaned `.{world}.hg-prev` or `.{world}.hg-stage` artifacts under `saves/`.
+    if let Some(inst) = state.selected_installation().cloned() {
+        let saves_dir = Path::new(&inst.game_dir).join("saves");
+        let mut orphaned_targets: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&saves_dir) {
+            let mut seen = std::collections::BTreeSet::new();
+            for entry in rd.filter_map(Result::ok) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(stem) = name.strip_prefix('.').and_then(|s| {
+                    s.strip_suffix(".hg-prev")
+                        .or_else(|| s.strip_suffix(".hg-stage"))
+                }) {
+                    if !stem.is_empty() && seen.insert(stem.to_owned()) {
+                        orphaned_targets.push(saves_dir.join(stem));
+                    }
+                }
+            }
+        }
+        if !orphaned_targets.is_empty() {
+            card_frame(pal).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    status_pill(ui, "RECOVERY AVAILABLE", pal.warning, pal);
+                    ui.label(
+                        RichText::new(format!(
+                            "Interrupted world restore staging detected for {} world(s). Recovery restores missing worlds from .hg-prev and cleans stale .hg-stage folders without overwriting existing worlds.",
+                            orphaned_targets.len()
+                        ))
+                        .small()
+                        .color(pal.text),
+                    );
+                    if danger_button(ui, "Recover All World Staging", Vec2::new(190.0, 28.0), pal)
+                        .clicked()
+                    {
+                        let targets = orphaned_targets.clone();
+                        let tx = state.tx.clone();
+                        state.runtime.spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                let mut count = 0usize;
+                                for t in targets {
+                                    if crate::security::recover_interrupted_staging(&t)? {
+                                        count += 1;
+                                    }
+                                }
+                                anyhow::Ok(count)
+                            })
+                            .await;
+                            match res {
+                                Ok(Ok(n)) => {
+                                    let _ = tx.send(AppEvent::Toast(
+                                        format!("Recovered staging state for {n} world(s)."),
+                                        false,
+                                    ));
+                                    let _ = tx.send(AppEvent::RefreshAll);
+                                }
+                                Ok(Err(e)) => {
+                                    let _ = tx.send(AppEvent::Toast(
+                                        format!("World recovery failed: {e}"),
+                                        true,
+                                    ));
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(AppEvent::Toast(
+                                        format!("World recovery panicked: {e}"),
+                                        true,
+                                    ));
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+    }
 
     if state.worlds.is_empty() {
         empty_state_card(
@@ -83,6 +160,49 @@ pub fn render_worlds(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                                 .clicked()
                             {
                                 let _ = open::that(&w.path);
+                            }
+                            if crate::security::has_interrupted_staging(Path::new(&w.path))
+                                && danger_button(ui, "Recover Staging", Vec2::new(124.0, 30.0), pal)
+                                    .clicked()
+                            {
+                                let target_dir = std::path::PathBuf::from(&w.path);
+                                let name = w.level_name.clone();
+                                let tx = state.tx.clone();
+                                state.runtime.spawn(async move {
+                                    match tokio::task::spawn_blocking(move || {
+                                        crate::security::recover_interrupted_staging(&target_dir)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(true)) => {
+                                            let _ = tx.send(AppEvent::Toast(
+                                                format!(
+                                                    "Recovered interrupted staging for '{name}' (existing world preserved)."
+                                                ),
+                                                false,
+                                            ));
+                                            let _ = tx.send(AppEvent::RefreshAll);
+                                        }
+                                        Ok(Ok(false)) => {
+                                            let _ = tx.send(AppEvent::Toast(
+                                                format!("No staging recovery needed for '{name}'."),
+                                                false,
+                                            ));
+                                        }
+                                        Ok(Err(e)) => {
+                                            let _ = tx.send(AppEvent::Toast(
+                                                format!("Recovery failed: {e}"),
+                                                true,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(AppEvent::Toast(
+                                                format!("Recovery task panicked: {e}"),
+                                                true,
+                                            ));
+                                        }
+                                    }
+                                });
                             }
                             if primary_button(ui, "Backup ZIP", Vec2::new(104.0, 30.0), pal)
                                 .clicked()

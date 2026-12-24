@@ -265,6 +265,38 @@ pub struct GameEntryDto {
     pub updated_at: i64,
 }
 
+/// Shared launch-configuration profile belonging to a game in the unified library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameProfileDto {
+    pub id: String,
+    pub game_id: String,
+    pub name: String,
+    pub launch_args: String,
+    pub working_dir: Option<String>,
+    pub notes: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Summary record for a completed measured performance monitoring session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerfSessionDto {
+    pub id: String,
+    pub target_kind: String,
+    pub target_id: String,
+    pub target_name: String,
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub sample_count: usize,
+    pub avg_cpu_percent: f32,
+    pub peak_cpu_percent: f32,
+    pub avg_ram_used_mb: u64,
+    pub peak_ram_used_mb: u64,
+    pub notes: Option<String>,
+}
+
 /// State of a fail-closed release manifest update check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]

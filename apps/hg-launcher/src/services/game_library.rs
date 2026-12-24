@@ -28,6 +28,32 @@ pub const STRIPPED_LAUNCH_ENV_VARS: &[&str] = &[
     "HG_CURSEFORGE_API_KEY",
 ];
 
+/// Maximum total length of user-supplied external launch arguments.
+pub const MAX_LAUNCH_ARGS_BYTES: usize = 2048;
+/// Maximum number of whitespace-separated external launch arguments.
+pub const MAX_LAUNCH_ARGS_COUNT: usize = 64;
+
+/// Validates user-supplied external game launch arguments before spawning a process.
+pub fn validate_launch_args(args: &str) -> Result<Vec<String>> {
+    if args.len() > MAX_LAUNCH_ARGS_BYTES {
+        return Err(anyhow!(
+            "Launch arguments exceed {MAX_LAUNCH_ARGS_BYTES} bytes"
+        ));
+    }
+    if args.chars().any(|c| c.is_control()) {
+        return Err(anyhow!(
+            "Launch arguments must not contain control characters or newlines"
+        ));
+    }
+    let tokens: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+    if tokens.len() > MAX_LAUNCH_ARGS_COUNT {
+        return Err(anyhow!(
+            "Launch arguments exceed {MAX_LAUNCH_ARGS_COUNT} token limit"
+        ));
+    }
+    Ok(tokens)
+}
+
 /// Validates a user-supplied executable path and computes its availability status.
 pub fn validate_game_exe(exe_path: &str) -> Result<GameEntryStatus> {
     if exe_path.trim().is_empty() || exe_path.contains('\0') {
@@ -271,7 +297,7 @@ pub fn launch_external_game(game: &GameEntryDto) -> Result<u32> {
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    for tok in game.launch_args.split_whitespace() {
+    for tok in validate_launch_args(&game.launch_args)? {
         cmd.arg(tok);
     }
     for var in STRIPPED_LAUNCH_ENV_VARS {
@@ -318,6 +344,142 @@ pub fn scan_steamapps_manifests(steamapps_dir: &Path) -> Result<Vec<(String, Pat
         }
     }
     Ok(results)
+}
+
+fn find_steam_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        if let Ok(key) = hkcu.open_subkey("Software\\Valve\\Steam") {
+            if let Ok(path_s) = key.get_value::<String, _>("SteamPath") {
+                let p = PathBuf::from(path_s);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    for candidate in [r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"] {
+        let p = PathBuf::from(candidate);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_primary_game_exe(game_dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in WalkDir::new(game_dir)
+        .max_depth(3)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !ext.eq_ignore_ascii_case("exe") {
+            continue;
+        }
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if is_ignored_helper_exe(&fname) {
+            continue;
+        }
+        let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        if best.as_ref().is_none_or(|(best_sz, _)| sz > *best_sz) {
+            best = Some((sz, path.to_path_buf()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Discovers installed Steam games read-only using `libraryfolders.vdf` and `appmanifest_*.acf`.
+/// Deduplicates library roots and executables and skips helper/installer binaries.
+pub fn discover_steam_games(steam_root: Option<&Path>) -> Result<Vec<GameEntryDto>> {
+    let root = match steam_root {
+        Some(p) => {
+            if !p.is_dir() {
+                return Err(anyhow!(
+                    "Steam root folder does not exist: {}",
+                    p.display()
+                ));
+            }
+            p.to_path_buf()
+        }
+        None => find_steam_root().ok_or_else(|| {
+            anyhow!(
+                "No Steam installation found in default locations. Use 'Scan Steam Folder...' to select one manually."
+            )
+        })?,
+    };
+
+    let mut lib_roots: Vec<PathBuf> = vec![root.clone()];
+    let vdf_path = root.join("steamapps").join("libraryfolders.vdf");
+    if vdf_path.is_file() {
+        let meta = fs::metadata(&vdf_path)?;
+        if meta.len() as usize <= MAX_VDF_BYTES {
+            let content = fs::read_to_string(&vdf_path)?;
+            for lib in parse_steam_library_paths(&content)? {
+                if !lib_roots.iter().any(|existing| {
+                    existing
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&lib.to_string_lossy())
+                }) {
+                    lib_roots.push(lib);
+                }
+            }
+        }
+    }
+
+    let now = unix_millis_now();
+    let mut seen_exes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut discovered = Vec::new();
+    for lib in lib_roots {
+        let steamapps = lib.join("steamapps");
+        if !steamapps.is_dir() {
+            continue;
+        }
+        for (title, install_dir) in scan_steamapps_manifests(&steamapps)? {
+            if discovered.len() >= MAX_SCAN_RESULTS {
+                break;
+            }
+            let Some(exe_path) = find_primary_game_exe(&install_dir) else {
+                continue;
+            };
+            let Some(exe_str) = exe_path.to_str() else {
+                continue;
+            };
+            let key = exe_str.to_ascii_lowercase();
+            if !seen_exes.insert(key) {
+                continue;
+            }
+            discovered.push(GameEntryDto {
+                id: Uuid::new_v4().to_string(),
+                title,
+                source: GameSource::Steam,
+                install_dir: install_dir.to_string_lossy().into_owned(),
+                exe_path: exe_str.to_owned(),
+                launch_args: String::new(),
+                working_dir: Some(install_dir.to_string_lossy().into_owned()),
+                icon_path: None,
+                last_played_at: None,
+                playtime_secs: 0,
+                status: GameEntryStatus::Ready,
+                created_at: now,
+                updated_at: now,
+            });
+        }
+    }
+    Ok(discovered)
 }
 
 #[cfg(test)]
@@ -402,5 +564,142 @@ mod tests {
 
         db.delete_game(&entry.id).unwrap();
         assert!(db.list_games().unwrap().is_empty());
+    }
+
+    #[test]
+    fn launch_arg_validation_and_v6_profiles_and_perf_sessions() {
+        assert_eq!(validate_launch_args("").unwrap().len(), 0);
+        assert_eq!(
+            validate_launch_args("-windowed -novid").unwrap(),
+            vec!["-windowed", "-novid"]
+        );
+        assert!(validate_launch_args("bad\0arg").is_err());
+        assert!(validate_launch_args("bad\narg").is_err());
+        assert!(validate_launch_args(&"a".repeat(MAX_LAUNCH_ARGS_BYTES + 1)).is_err());
+        let too_many = (0..65)
+            .map(|i| format!("-a{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(validate_launch_args(&too_many).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = LauncherDatabase::open(dir.path()).unwrap();
+        let exe = dir.path().join("Game.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        let game = build_custom_game_entry(&exe, Some("Game")).unwrap();
+        db.upsert_game(&game).unwrap();
+
+        let prof = hg_platform_core::GameProfileDto {
+            id: "gp-1".to_owned(),
+            game_id: game.id.clone(),
+            name: "Windowed Debug".to_owned(),
+            launch_args: "-windowed".to_owned(),
+            working_dir: None,
+            notes: Some("test profile".to_owned()),
+            created_at: 1,
+            updated_at: 1,
+        };
+        db.upsert_game_profile(&prof).unwrap();
+        assert_eq!(db.list_game_profiles(&game.id).unwrap().len(), 1);
+        db.apply_game_profile(&game.id, "-windowed -novid", Some("C:/games"))
+            .unwrap();
+        let updated = &db.list_games().unwrap()[0];
+        assert_eq!(updated.launch_args, "-windowed -novid");
+        assert_eq!(updated.working_dir.as_deref(), Some("C:/games"));
+
+        let moved_exe = dir.path().join("GameMoved.exe");
+        fs::write(&moved_exe, b"MZ").unwrap();
+        db.relink_game_exe(
+            &game.id,
+            moved_exe.to_str().unwrap(),
+            dir.path().to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            db.list_games().unwrap()[0].exe_path,
+            moved_exe.to_str().unwrap()
+        );
+
+        // Relinking onto another game's exe returns a friendly conflict error.
+        let other_exe = dir.path().join("OtherGame.exe");
+        fs::write(&other_exe, b"MZ").unwrap();
+        let other = build_custom_game_entry(&other_exe, Some("Other Game")).unwrap();
+        db.upsert_game(&other).unwrap();
+        let err = db
+            .relink_game_exe(
+                &game.id,
+                other_exe.to_str().unwrap(),
+                dir.path().to_str().unwrap(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("Other Game"));
+
+        let session = hg_platform_core::PerfSessionDto {
+            id: "ps-1".to_owned(),
+            target_kind: "system".to_owned(),
+            target_id: "sys".to_owned(),
+            target_name: "Host".to_owned(),
+            started_at: 100,
+            ended_at: 200,
+            sample_count: 10,
+            avg_cpu_percent: 24.5,
+            peak_cpu_percent: 58.0,
+            avg_ram_used_mb: 6144,
+            peak_ram_used_mb: 7200,
+            notes: None,
+        };
+        db.insert_perf_session(&session).unwrap();
+        assert_eq!(db.list_perf_sessions(10).unwrap().len(), 1);
+        db.update_perf_session_notes("ps-1", Some("updated note"))
+            .unwrap();
+        assert_eq!(
+            db.list_perf_sessions(10).unwrap()[0].notes.as_deref(),
+            Some("updated note")
+        );
+        db.delete_perf_session("ps-1").unwrap();
+        assert!(db.list_perf_sessions(10).unwrap().is_empty());
+
+        // Clone / rename / edit game profile persistence via list_all_game_profiles.
+        let mut cloned = prof.clone();
+        cloned.id = "gp-2".to_owned();
+        cloned.name = "Windowed Copy".to_owned();
+        cloned.launch_args = "-windowed -high".to_owned();
+        db.upsert_game_profile(&cloned).unwrap();
+        let all = db.list_all_game_profiles().unwrap();
+        assert_eq!(all.get(&game.id).unwrap().len(), 2);
+
+        db.delete_game_profile("gp-1").unwrap();
+        db.delete_game_profile("gp-2").unwrap();
+        assert!(db.list_game_profiles(&game.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn discovers_steam_games_deduplicates_and_rejects_missing_root() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(discover_steam_games(Some(&dir.path().join("nope"))).is_err());
+
+        let steamapps = dir.path().join("steamapps");
+        let game_dir = steamapps.join("common").join("CoolGame");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join("CoolGame.exe"), vec![0u8; 4096]).unwrap();
+        fs::write(game_dir.join("unins000.exe"), vec![0u8; 8192]).unwrap();
+        fs::write(
+            steamapps.join("appmanifest_1234.acf"),
+            "\"AppState\"\n{\n  \"name\" \"Cool Game\"\n  \"installdir\" \"CoolGame\"\n}\n",
+        )
+        .unwrap();
+        // Duplicate reference to the same root in libraryfolders.vdf should not duplicate results.
+        let escaped = dir.path().to_string_lossy().replace('\\', "\\\\");
+        fs::write(
+            steamapps.join("libraryfolders.vdf"),
+            format!("\"libraryfolders\" {{ \"0\" {{ \"path\" \"{escaped}\" }} }}"),
+        )
+        .unwrap();
+
+        let found = discover_steam_games(Some(dir.path())).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Cool Game");
+        assert_eq!(found[0].source, GameSource::Steam);
+        assert!(found[0].exe_path.ends_with("CoolGame.exe"));
     }
 }
