@@ -93,6 +93,7 @@ impl RuntimeServerState {
         );
         for id in [
             hg_resource::RESOURCE_ENGINE_SUBSYSTEM_ID,
+            hg_audio::AUDIO_ENGINE_SUBSYSTEM_ID,
             hg_physics::PHYSICS_ENGINE_SUBSYSTEM_ID,
             hg_world::WORLD_ENGINE_SUBSYSTEM_ID,
             hg_entity::ENTITY_ENGINE_SUBSYSTEM_ID,
@@ -109,6 +110,9 @@ impl RuntimeServerState {
             hg_resource::ResourceRegistry::new(None, hg_resource::DEFAULT_CACHE_BUDGET_BYTES)
                 .expect("valid default resource registry");
         let resource_sub = hg_resource::ResourceEngineSubsystem::new(resource_reg, None);
+        let (audio_sub, _audio_queue) =
+            hg_audio::AudioEngineSubsystem::headless(hg_audio::AudioConfig::default())
+                .expect("valid default audio subsystem");
         let world = hg_world::WorldEngine::new("hg-native-world");
         let mut physics_sub =
             hg_physics::PhysicsEngineSubsystem::new(hg_physics::PhysicsWorld::new());
@@ -127,7 +131,7 @@ impl RuntimeServerState {
         })
         .and_then(|b| {
             b.with_worker_pool_config(WorkerPoolConfig {
-                worker_count: Some(1),
+                worker_count: Some(2),
                 queue_capacity: 64,
                 thread_name_prefix: "hg-native-worker".to_owned(),
                 ..WorkerPoolConfig::default()
@@ -144,6 +148,7 @@ impl RuntimeServerState {
         .and_then(|b| b.register_subsystem(physics_sub))
         .and_then(|b| b.register_subsystem(world_sub))
         .and_then(|b| b.register_subsystem(entity_sub))
+        .and_then(|b| b.register_subsystem(audio_sub))
         .and_then(|b| b.register_subsystem(graphics_sub))
         .and_then(|b| b.build())
         .expect("valid default hg-core engine configuration");

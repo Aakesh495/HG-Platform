@@ -1,0 +1,27 @@
+[package]
+name = "hg-audio"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license = "LGPL-3.0-or-later"
+authors.workspace = true
+description = "HG Audio Engine — real-time-safe mixer, 2D/3D spatial audio, DSP, streaming, and device runtime for HG Platform"
+
+[features]
+default = []
+cpal-backend = ["dep:cpal"]
+
+[dependencies]
+cpal = { version = "0.18", optional = true }
+hg-core = { path = "../hg-core" }
+hg-performance = { path = "../hg-performance" }
+hg-resource = { path = "../hg-resource" }
+rtrb = "0.3"
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hg-entity = { path = "../hg-entity" }
+hg-physics = { path = "../hg-physics" }
+hg-world = { path = "../hg-world" }
+serde_json.workspace = true

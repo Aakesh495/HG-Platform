@@ -99,4 +99,19 @@ impl ConfinedAssetRoot {
         }
         Ok(buf)
     }
+
+    /// Opens a confined regular file handle for incremental streaming (e.g., long-form music
+    /// playback in HG Audio Engine) without loading the entire asset into memory.
+    ///
+    /// Enforces the exact same path-normalization, symlink-rejection, and root-confinement checks
+    /// as [`Self::read_bounded`].
+    pub fn open_stream(&self, logical_path: &str) -> ResourceResult<(File, u64)> {
+        let path = self.resolve_file(logical_path)?;
+        let file = File::open(&path)
+            .map_err(|_| ResourceError::Io("failed to open resource stream".to_owned()))?;
+        let meta = file
+            .metadata()
+            .map_err(|_| ResourceError::Io("failed to stat resource stream".to_owned()))?;
+        Ok((file, meta.len()))
+    }
 }

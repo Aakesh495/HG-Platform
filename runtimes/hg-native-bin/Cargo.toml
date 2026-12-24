@@ -12,6 +12,7 @@ name = "hg-native"
 path = "src/main.rs"
 
 [dependencies]
+hg-audio = { path = "../../engines/hg-audio" }
 hg-chunk-store = { path = "../../engines/hg-chunk-store" }
 hg-core = { path = "../../engines/hg-core" }
 hg-entity = { path = "../../engines/hg-entity" }
