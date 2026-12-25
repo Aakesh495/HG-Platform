@@ -1908,6 +1908,7 @@ dependencies = [
 name = "hg-native-bin"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "hg-audio",
  "hg-chunk-store",
  "hg-core",

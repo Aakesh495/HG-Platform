@@ -35,6 +35,7 @@ pub mod loader;
 pub mod lz4;
 pub mod metadata;
 pub mod nbt;
+pub mod player;
 pub mod region;
 
 pub use chunk::{
@@ -57,5 +58,10 @@ pub use metadata::{McDifficultySettings, McLevelMetadata, McWorldGenSettings};
 pub use nbt::{
     decode_modified_utf8, decompress_bounded, encode_modified_utf8, read_nbt, read_nbt_auto,
     write_nbt, write_nbt_gzip, write_nbt_zlib, NbtCompression, NbtLimits, NbtTag,
+};
+pub use player::{
+    ChunkStreamTicket, McChunkStreamer, McPlayerController, McPlayerEntityState, McPlayerInput,
+    McRenderChunk, McVisualBlockRegistry, MAX_PENDING_CHUNKS, PLAYER_EYE_HEIGHT, PLAYER_HALF_WIDTH,
+    PLAYER_HEIGHT, UNKNOWN_BLOCK_VOXEL_ID,
 };
 pub use region::{McRegionCompression, McRegionEntry, McRegionFile, REGION_SECTOR_BYTES};

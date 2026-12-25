@@ -7,6 +7,7 @@
 //! - Real offscreen GPU frame rendering + pixel readback verification ([`WgpuVoxelRenderer::render_offscreen_rgba`]).
 //! - Live Windows presentation surface rendering with resize and surface-loss recovery.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -14,9 +15,38 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::voxel_mesh::{
-    generate_procedural_block_atlas, ChunkMesh, VoxelVertex, ATLAS_HEIGHT, ATLAS_WIDTH,
+    generate_procedural_block_atlas, ChunkMesh, ChunkMeshPair, VoxelVertex, ATLAS_HEIGHT,
+    ATLAS_WIDTH,
 };
 use crate::{GraphicsError, GraphicsResult};
+
+/// Summary telemetry for all GPU-resident voxel chunks.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkRenderStats {
+    /// Number of uploaded chunks currently resident on the GPU.
+    pub visible_chunks: usize,
+    /// Total opaque faces across resident chunks.
+    pub opaque_faces: usize,
+    /// Total transparent faces across resident chunks.
+    pub transparent_faces: usize,
+    /// Total GPU vertices across resident chunks.
+    pub vertex_count: usize,
+    /// Total GPU indices across resident chunks.
+    pub index_count: usize,
+}
+
+struct GpuMeshSlice {
+    vertex_buf: wgpu::Buffer,
+    index_buf: wgpu::Buffer,
+    vertex_count: usize,
+    index_count: u32,
+    face_count: usize,
+}
+
+struct GpuChunkBuffers {
+    opaque: Option<GpuMeshSlice>,
+    transparent: Option<GpuMeshSlice>,
+}
 
 /// Uniform block uploaded to the WGSL voxel shader.
 #[repr(C)]
@@ -83,11 +113,13 @@ pub struct WgpuVoxelRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    transparent_pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     globals_buf: wgpu::Buffer,
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     index_count: u32,
+    chunks: BTreeMap<(i32, i32), GpuChunkBuffers>,
     format: wgpu::TextureFormat,
     adapter_info: wgpu::AdapterInfo,
 }
@@ -294,7 +326,8 @@ impl WgpuVoxelRenderer {
             push_constant_ranges: &[],
         });
 
-        let vertex_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
+        let vertex_attrs =
+            wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("hg-voxel-pipeline"),
             layout: Some(&layout),
@@ -335,6 +368,46 @@ impl WgpuVoxelRenderer {
             multiview: None,
             cache: None,
         });
+        let transparent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hg-voxel-transparent-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<VoxelVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &vertex_attrs,
+                }],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Back),
+                front_face: wgpu::FrontFace::Ccw,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
 
         let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("hg-voxel-vb"),
@@ -351,11 +424,13 @@ impl WgpuVoxelRenderer {
             device,
             queue,
             pipeline,
+            transparent_pipeline,
             bind_group,
             globals_buf,
             vertex_buf,
             index_buf,
             index_count: initial_mesh.indices.len() as u32,
+            chunks: BTreeMap::new(),
             format,
             adapter_info,
         })
@@ -383,6 +458,74 @@ impl WgpuVoxelRenderer {
                 usage: wgpu::BufferUsages::INDEX,
             });
         self.index_count = mesh.indices.len() as u32;
+    }
+
+    /// Uploads or replaces GPU buffers for a single chunk section `(cx, cz)`.
+    pub fn upload_chunk_mesh(&mut self, coord: (i32, i32), pair: &ChunkMeshPair) {
+        if pair.is_empty() {
+            self.chunks.remove(&coord);
+            return;
+        }
+        let make_slice = |m: &ChunkMesh, tag: &str| -> Option<GpuMeshSlice> {
+            if m.indices.is_empty() {
+                return None;
+            }
+            Some(GpuMeshSlice {
+                vertex_buf: self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(tag),
+                        contents: bytemuck::cast_slice(&m.vertices),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+                index_buf: self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some(tag),
+                        contents: bytemuck::cast_slice(&m.indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    }),
+                vertex_count: m.vertices.len(),
+                index_count: m.indices.len() as u32,
+                face_count: m.face_count,
+            })
+        };
+        let buffers = GpuChunkBuffers {
+            opaque: make_slice(&pair.opaque, "hg-chunk-opaque"),
+            transparent: make_slice(&pair.transparent, "hg-chunk-transparent"),
+        };
+        self.chunks.insert(coord, buffers);
+    }
+
+    /// Releases GPU buffers belonging to chunk `(cx, cz)`.
+    pub fn remove_chunk_mesh(&mut self, coord: (i32, i32)) -> bool {
+        self.chunks.remove(&coord).is_some()
+    }
+
+    /// Releases all resident multi-chunk GPU buffers.
+    pub fn clear_chunk_meshes(&mut self) {
+        self.chunks.clear();
+    }
+
+    /// Returns telemetry across all uploaded multi-chunk GPU buffers.
+    pub fn render_stats(&self) -> ChunkRenderStats {
+        let mut stats = ChunkRenderStats {
+            visible_chunks: self.chunks.len(),
+            ..Default::default()
+        };
+        for c in self.chunks.values() {
+            if let Some(op) = c.opaque.as_ref() {
+                stats.opaque_faces += op.face_count;
+                stats.vertex_count += op.vertex_count;
+                stats.index_count += op.index_count as usize;
+            }
+            if let Some(tr) = c.transparent.as_ref() {
+                stats.transparent_faces += tr.face_count;
+                stats.vertex_count += tr.vertex_count;
+                stats.index_count += tr.index_count as usize;
+            }
+        }
+        stats
     }
 
     /// Updates camera uniform buffer.
@@ -583,8 +726,31 @@ impl WgpuVoxelRenderer {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
-        pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..self.index_count, 0, 0..1);
+        if self.chunks.is_empty() {
+            if self.index_count > 0 {
+                pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+                pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..self.index_count, 0, 0..1);
+            }
+        } else {
+            // Pass 1: opaque chunks with depth write enabled.
+            for chunk in self.chunks.values() {
+                if let Some(op) = chunk.opaque.as_ref() {
+                    pass.set_vertex_buffer(0, op.vertex_buf.slice(..));
+                    pass.set_index_buffer(op.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..op.index_count, 0, 0..1);
+                }
+            }
+            // Pass 2: transparent chunks (water/glass) alpha-blended with depth write off.
+            pass.set_pipeline(&self.transparent_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            for chunk in self.chunks.values() {
+                if let Some(tr) = chunk.transparent.as_ref() {
+                    pass.set_vertex_buffer(0, tr.vertex_buf.slice(..));
+                    pass.set_index_buffer(tr.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..tr.index_count, 0, 0..1);
+                }
+            }
+        }
     }
 }

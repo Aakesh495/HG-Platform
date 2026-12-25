@@ -17,11 +17,13 @@ pub mod voxel_mesh;
 pub mod wgpu_backend;
 
 pub use voxel_mesh::{
-    build_chunk_mesh, generate_procedural_block_atlas, tile_for_block, BlockTextureTile, ChunkMesh,
-    VoxelVertex, ATLAS_HEIGHT, ATLAS_TILE_COUNT, ATLAS_WIDTH, TILE_SIZE,
+    build_chunk_mesh, build_chunk_mesh_with_light, classify_block, generate_procedural_block_atlas,
+    is_transparent_block, light_factor_from_level, tile_for_block, BlockClassification,
+    BlockTextureTile, ChunkMesh, ChunkMeshPair, VoxelVertex, ATLAS_HEIGHT, ATLAS_TILE_COUNT,
+    ATLAS_WIDTH, MAX_CHUNK_MESH_VERTICES, TILE_SIZE,
 };
 #[cfg(feature = "wgpu-backend")]
-pub use wgpu_backend::{build_view_proj, VoxelGlobals, WgpuVoxelRenderer};
+pub use wgpu_backend::{build_view_proj, ChunkRenderStats, VoxelGlobals, WgpuVoxelRenderer};
 
 use std::any::Any;
 use std::num::NonZeroU32;
