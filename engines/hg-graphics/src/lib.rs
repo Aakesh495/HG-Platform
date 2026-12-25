@@ -23,7 +23,11 @@ pub use voxel_mesh::{
     ATLAS_WIDTH, MAX_CHUNK_MESH_VERTICES, TILE_SIZE,
 };
 #[cfg(feature = "wgpu-backend")]
+pub use wgpu;
+#[cfg(feature = "wgpu-backend")]
 pub use wgpu_backend::{build_view_proj, ChunkRenderStats, VoxelGlobals, WgpuVoxelRenderer};
+#[cfg(feature = "wgpu-backend")]
+pub use winit;
 
 use std::any::Any;
 use std::num::NonZeroU32;

@@ -2114,10 +2114,13 @@ dependencies = [
  "hg-graphics",
  "hg-performance",
  "hg-physics",
+ "image",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
+ "zip",
 ]
 
 [[package]]

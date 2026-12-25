@@ -37,6 +37,8 @@ pub mod metadata;
 pub mod nbt;
 pub mod player;
 pub mod region;
+pub mod resource_pack;
+pub mod validator;
 
 pub use chunk::{
     unpack_non_spanning_indices, BlockState, BlockStateRegistry, ChunkPaletteFormat,
@@ -65,3 +67,9 @@ pub use player::{
     PLAYER_HEIGHT, UNKNOWN_BLOCK_VOXEL_ID,
 };
 pub use region::{McRegionCompression, McRegionEntry, McRegionFile, REGION_SECTOR_BYTES};
+pub use resource_pack::{
+    load_user_resource_pack, validate_pack_entry_path, LoadedResourcePack, McResourcePackReport,
+    MAX_PACK_ENTRIES, MAX_PACK_FILE_BYTES, MAX_TEXTURE_DIM, MC_26_3_RESOURCE_PACK_MAJOR,
+    PACK_ATLAS_BYTES, PACK_ATLAS_TILE_COUNT, PACK_TILE_SIZE, SUPPORTED_BLOCK_TEXTURES,
+};
+pub use validator::{validate_world_readonly, DimensionValidationSummary, WorldValidationReport};

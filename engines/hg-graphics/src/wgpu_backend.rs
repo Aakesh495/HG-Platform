@@ -115,6 +115,7 @@ pub struct WgpuVoxelRenderer {
     pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
+    atlas_tex: wgpu::Texture,
     globals_buf: wgpu::Buffer,
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
@@ -426,6 +427,7 @@ impl WgpuVoxelRenderer {
             pipeline,
             transparent_pipeline,
             bind_group,
+            atlas_tex,
             globals_buf,
             vertex_buf,
             index_buf,
@@ -439,6 +441,38 @@ impl WgpuVoxelRenderer {
     /// Returns hardware adapter details (`name`, `backend`, `device_type`, `driver`).
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
         &self.adapter_info
+    }
+
+    /// Uploads a replacement `ATLAS_WIDTH × ATLAS_HEIGHT` RGBA8 block texture atlas (e.g., from
+    /// a validated user-supplied resource pack) without rebuilding pipelines.
+    pub fn update_atlas_rgba(&self, rgba: &[u8]) -> GraphicsResult<()> {
+        let expected = (ATLAS_WIDTH * ATLAS_HEIGHT * 4) as usize;
+        if rgba.len() != expected {
+            return Err(GraphicsError::InvalidConfig {
+                field: "atlas_rgba",
+                message: format!("expected {expected} bytes for {ATLAS_WIDTH}x{ATLAS_HEIGHT} RGBA8 atlas, got {}", rgba.len()),
+            });
+        }
+        self.queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &self.atlas_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(ATLAS_WIDTH * 4),
+                rows_per_image: Some(ATLAS_HEIGHT),
+            },
+            wgpu::Extent3d {
+                width: ATLAS_WIDTH,
+                height: ATLAS_HEIGHT,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
     }
 
     /// Replaces the uploaded chunk mesh buffers on the GPU (e.g., when a block changes state).
