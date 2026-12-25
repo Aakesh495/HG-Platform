@@ -1,6 +1,9 @@
 use crate::app::{AppEvent, AppState, NavTab};
 use crate::database::models::{GcType, Installation, JvmPresetId, LoaderType, PerformanceMode};
-use crate::minecraft::fetch_mojang_manifest;
+use crate::minecraft::{
+    fetch_mojang_manifest, list_install_states, remove_version, reverify_version,
+    NativeCompatStatus, NativeStoragePaths, VersionCompatibilityRegistry,
+};
 use crate::ui::components::{empty_state_card, primary_button, secondary_button, skeleton_card};
 use crate::ui::dashboard::trigger_install;
 use crate::ui::theme::{card_frame, page_header, pill_badge, HgPalette};
@@ -32,9 +35,69 @@ pub fn render_versions(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
     page_header(
         ui,
         "Minecraft Versions",
-        "Official Mojang Piston Meta v2 catalog — create Vanilla, Fabric, Quilt, Forge, or NeoForge profiles",
+        "Official Mojang Piston Meta v2 catalog — isolated HG Native 26.3 storage + legacy Java profiles",
         pal,
     );
+
+    let compat_registry = VersionCompatibilityRegistry::default();
+    let native_paths = NativeStoragePaths::from_platform_root(&state.data_dir);
+    let installed_native = list_install_states(&native_paths);
+
+    // Isolated HG-Platform-2.0 Native Storage Status Card
+    card_frame(pal).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            pill_badge(ui, "HG NATIVE 2.0", pal.accent_dim, Color32::WHITE);
+            ui.label(
+                RichText::new(format!(
+                    "Isolated storage: HG-Platform-2.0/  •  Installed native versions: {}  •  Supported: Minecraft 26.3 (DataVersion 5023)",
+                    installed_native.len()
+                ))
+                .small()
+                .color(pal.muted),
+            );
+        });
+        for rec in installed_native {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "MC {}  •  State: {:?}  •  Libs verified: {}  •  Prepared: {}",
+                        rec.version_id,
+                        rec.state,
+                        rec.libraries_verified,
+                        if rec.prepared_manifest_exists { "Yes" } else { "No" }
+                    ))
+                    .small()
+                    .color(pal.text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if secondary_button(ui, "Remove", Vec2::new(72.0, 24.0), pal).clicked() {
+                        match remove_version(&native_paths, &rec.version_id) {
+                            Ok(()) => state.notify(
+                                format!("Removed isolated native version '{}'.", rec.version_id),
+                                false,
+                            ),
+                            Err(e) => state.notify(format!("Remove error: {e}"), true),
+                        }
+                    }
+                    if secondary_button(ui, "Reverify", Vec2::new(76.0, 24.0), pal).clicked() {
+                        match reverify_version(&native_paths, &rec.version_id) {
+                            Ok(rep) if rep.ok => state.notify(
+                                format!("Verified MC {} integrity (JSON/JAR/libs OK).", rep.version_id),
+                                false,
+                            ),
+                            Ok(rep) => state.notify(
+                                format!("MC {} integrity issues: {}", rep.version_id, rep.issues.join("; ")),
+                                true,
+                            ),
+                            Err(e) => state.notify(format!("Verify error: {e}"), true),
+                        }
+                    }
+                });
+            });
+        }
+    });
+    ui.add_space(8.0);
 
     if state.manifest.is_empty() && !state.manifest_loading && state.manifest_error.is_none() {
         fetch_manifest_async(state);
@@ -147,6 +210,21 @@ pub fn render_versions(ui: &mut Ui, state: &mut AppState, pal: &HgPalette) {
                                         Color32::WHITE
                                     } else {
                                         pal.warning
+                                    },
+                                );
+                                let compat = compat_registry.status_for(&v.id);
+                                pill_badge(
+                                    ui,
+                                    compat.badge_label(),
+                                    if compat == NativeCompatStatus::Supported {
+                                        pal.success
+                                    } else {
+                                        pal.panel
+                                    },
+                                    if compat == NativeCompatStatus::Supported {
+                                        Color32::BLACK
+                                    } else {
+                                        pal.muted
                                     },
                                 );
                             });
